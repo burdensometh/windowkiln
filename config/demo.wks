@@ -1,0 +1,7 @@
+# WindowKiln v1
+partition=p
+order=k
+direction=asc
+frame=range,preceding:2,following:3
+project=amount,weight
+functions=sum:amount:total,count:amount:present,count_all:physical,row_number:rn,rank:rnk,dense_rank:dense,sum:weight:weight_total

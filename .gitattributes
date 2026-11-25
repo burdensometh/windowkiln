@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.wkcb binary
+*.wkr binary
+*.wko binary
+*.wkout binary
+*.wkm binary
+*.wkj binary
