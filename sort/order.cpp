@@ -3,6 +3,7 @@
 #include "sort/assembly.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <queue>
 
@@ -13,6 +14,80 @@ using Clock = std::chrono::steady_clock;
 
 fs::path run_path(const fs::path& directory, std::uint64_t generation, std::uint64_t ordinal) {
     return directory / (std::to_string(generation) + "-" + std::to_string(ordinal) + ".wkr");
+}
+
+fs::path run_index_stage_path(const fs::path& directory, std::uint64_t generation,
+                              std::uint64_t ordinal) {
+    return run_path(directory, generation, ordinal).string() + ".index-stage";
+}
+
+constexpr std::string_view checkpoint_tag = "WKPC1";
+constexpr std::size_t checkpoint_bytes = 168;
+
+fs::path checkpoint_stage_path(const fs::path& directory) {
+    return directory / "checkpoint.wkp.stage";
+}
+
+struct RoundCheckpoint {
+    JobIdentity identity;
+    std::uint64_t round;
+    std::uint64_t runs;
+};
+
+std::array<Byte, checkpoint_bytes> encode_checkpoint(const RoundCheckpoint& checkpoint) {
+    std::array<Byte, checkpoint_bytes> bytes{};
+    put_common(bytes, {tag(checkpoint_tag), checkpoint_bytes});
+    put_digest(bytes, 16, checkpoint.identity.input);
+    put_digest(bytes, 48, checkpoint.identity.spec);
+    put_digest(bytes, 80, checkpoint.identity.comparator);
+    put_le(bytes, 112, checkpoint.round);
+    put_le(bytes, 120, checkpoint.runs);
+    seal_crc(bytes);
+    return bytes;
+}
+
+RoundCheckpoint decode_checkpoint(std::span<const Byte> bytes) {
+    check_common(bytes, {tag(checkpoint_tag), checkpoint_bytes});
+    require_crc(bytes, "WKPC1 round checkpoint");
+    require_zero(bytes.subspan(128, 36), "WKPC1 round checkpoint");
+    RoundCheckpoint checkpoint{{get_digest(bytes, 16), get_digest(bytes, 48),
+                                get_digest(bytes, 80)},
+                               load_le<std::uint64_t>(bytes, 112),
+                               load_le<std::uint64_t>(bytes, 120)};
+    if (checkpoint.runs == 0) {
+        throw FormatError("WKPC1 checkpoint publishes an empty merge frontier");
+    }
+    return checkpoint;
+}
+
+void publish_checkpoint(const fs::path& directory, const RoundCheckpoint& checkpoint,
+                        Metrics& metrics, const Hooks* hooks) {
+    const auto stage = checkpoint_stage_path(directory);
+    const auto encoded = encode_checkpoint(checkpoint);
+    write_durable(stage, std::as_bytes(std::span(encoded.data(), encoded.size())), &metrics);
+    replace_file(stage, round_checkpoint_path(directory));
+    fire(hooks, Event::merge_round_synced, round_checkpoint_path(directory),
+         checkpoint.round, checkpoint.runs);
+}
+
+std::optional<RoundCheckpoint> read_checkpoint(const fs::path& directory,
+                                               const JobIdentity& identity,
+                                               const Hooks* hooks, Metrics& metrics) {
+    const auto path = round_checkpoint_path(directory);
+    if (!fs::exists(path)) {
+        return std::nullopt;
+    }
+    File file(path, File::Mode::read, hooks, &metrics);
+    if (file.size() != checkpoint_bytes) {
+        throw FormatError("WKPC1 unexpected checkpoint size");
+    }
+    std::array<Byte, checkpoint_bytes> bytes{};
+    file.read_exact(0, bytes);
+    auto checkpoint = decode_checkpoint(bytes);
+    if (checkpoint.identity != identity) {
+        throw FormatError("round checkpoint identity differs from the bound job");
+    }
+    return checkpoint;
 }
 
 std::uint32_t field_count(const BoundWindow& bound) {
@@ -44,11 +119,6 @@ void copy_row(VectorPageReader& reader, std::uint64_t row, VectorPageWriter& wri
         output.put(writer.payload(), field, writer.slot(), source.get(reader.payload(), field, slot));
     }
     writer.advance();
-}
-
-void erase_run(const fs::path& directory, std::uint64_t round, std::uint64_t ordinal,
-               Metrics& metrics) {
-    erase_file(run_path(directory, round, ordinal), &metrics);
 }
 
 std::size_t page_work(std::span<const VectorField> fields, std::uint32_t page_rows) {
@@ -150,8 +220,7 @@ std::uint32_t chunk_capacity(std::size_t slots, std::size_t work, std::size_t tr
 
 RunDescriptor flush_run(const fs::path& directory, SortChunk& chunk, const BoundWindow& bound,
                         const JobIdentity& identity, const SortPlan& plan, Budget& budget,
-                        Metrics& metrics, const Hooks* hooks) {
-    const auto ordinal = metrics.initial_runs;
+                        Metrics& metrics, const Hooks* hooks, std::uint64_t ordinal) {
     const auto path = run_path(directory, 0, ordinal);
     const auto fields = order_fields(bound);
     VectorPageWriter writer(path, order_descriptor(PageRole::run, identity, ordinal, 0, bound, plan),
@@ -187,21 +256,149 @@ void fill_chunk(SortChunk& chunk, ProjectedScan& scan, std::uint32_t page_rows) 
     }
 }
 
-std::uint64_t make_runs(ProjectedScan& scan, const fs::path& directory, const BoundWindow& bound,
-                        const JobIdentity& identity, const SortPlan& plan, std::uint64_t expected_rows,
-                        Budget& budget, Metrics& metrics, const Hooks* hooks) {
+// Generates only the initial runs missing from a previous attempt. Runs already durable
+// keep their deterministic ordinal, so a resumed initial phase never re-reads their rows.
+std::pmr::vector<RunDescriptor> make_initial_runs(
+    ProjectedScan& scan, const fs::path& directory, const BoundWindow& bound,
+    const JobIdentity& identity, const SortPlan& plan, std::uint64_t expected_rows,
+    std::uint64_t already_durable, Budget& budget, Metrics& metrics, const Hooks* hooks) {
     const auto capacity = plan.initial_chunk_rows;
     if (capacity == 0) {
         throw BudgetError("budget cannot fit an initial sort page and scan row");
     }
+    std::pmr::vector<RunDescriptor> runs(std::pmr::new_delete_resource());
+    RowOrdinal covered = 0;
+    for (std::uint64_t ordinal = 0; ordinal < already_durable; ++ordinal) {
+        const auto run = open_run(directory, 0, ordinal, bound, identity, hooks, metrics);
+        runs.push_back(run);
+        covered = checked_add(covered, run.rows);
+        ++metrics.initial_runs;
+    }
+    // Move the scan past the rows already captured by durable runs without projecting
+    // their payloads again; only the remaining original rows are read into new chunks.
+    scan.skip_to(covered);
     while (scan.position() < expected_rows) {
         const auto rows = std::min<std::uint64_t>(capacity, expected_rows - scan.position());
         SortChunk chunk(static_cast<std::uint32_t>(rows), scan.position(), bound, budget);
         fill_chunk(chunk, scan, plan.page_rows);
-        flush_run(directory, chunk, bound, identity, plan, budget, metrics, hooks);
+        runs.push_back(flush_run(directory, chunk, bound, identity, plan, budget, metrics, hooks,
+                                 runs.size()));
     }
     scan.require_end();
-    return metrics.initial_runs;
+    return runs;
+}
+
+// Files named "<generation>-<ordinal>.wkr"; every other name (checkpoints, staging
+// indexes) is ignored so an interrupted merge never enters the recovered frontier.
+struct RunLocation {
+    std::uint64_t generation;
+    std::uint64_t ordinal;
+};
+
+std::optional<RunLocation> parse_run_name(std::string_view name) {
+    const auto suffix = std::string_view(".wkr");
+    if (!name.ends_with(suffix) || name.size() <= suffix.size()) {
+        return std::nullopt;
+    }
+    const auto body = name.substr(0, name.size() - suffix.size());
+    const auto dash = body.find('-');
+    if (dash == std::string_view::npos || dash == 0 || dash + 1 == body.size()) {
+        return std::nullopt;
+    }
+    std::uint64_t generation = 0;
+    std::uint64_t ordinal = 0;
+    const auto parse = [](std::string_view text, std::uint64_t& value) {
+        const auto* begin = text.data();
+        const auto [end, error] = std::from_chars(begin, begin + text.size(), value);
+        return error == std::errc{} && end == begin + text.size();
+    };
+    if (!parse(body.substr(0, dash), generation) ||
+        !parse(body.substr(dash + 1), ordinal)) {
+        return std::nullopt;
+    }
+    return RunLocation{generation, ordinal};
+}
+
+void erase_generation(const fs::path& directory, std::uint64_t generation, Metrics& metrics) {
+    std::error_code error;
+    for (fs::directory_iterator current(directory, error), end; current != end; ++current) {
+        if (error) {
+            throw fs::filesystem_error("list sort workspace", directory, error);
+        }
+        if (!current->is_regular_file(error)) {
+            throw FormatError("unexpected nested entry in run workspace");
+        }
+        const auto name = current->path().filename().string();
+        constexpr auto stage_suffix = std::string_view(".index-stage");
+        if (name.ends_with(stage_suffix)) {
+            const auto base = parse_run_name(
+                name.substr(0, name.size() - stage_suffix.size()));
+            if (base && base->generation == generation) {
+                erase_file(current->path(), &metrics);
+            }
+            continue;
+        }
+        const auto location = parse_run_name(name);
+        if (location && location->generation == generation) {
+            erase_file(current->path(), &metrics);
+            erase_file(run_index_stage_path(directory, generation, location->ordinal), &metrics);
+        }
+    }
+}
+
+// Removes every run generation except the checkpointed frontier: half-round targets
+// above it and stale source runs below it (a stop between checkpoint publication and
+// source retirement can leave the latter). The checkpoint alone authorizes inputs.
+void erase_other_generations(const fs::path& directory, std::uint64_t keep, Metrics& metrics) {
+    std::error_code error;
+    std::pmr::vector<std::uint64_t> generations(std::pmr::new_delete_resource());
+    for (fs::directory_iterator current(directory, error), end; current != end; ++current) {
+        if (error) {
+            throw fs::filesystem_error("list sort workspace", directory, error);
+        }
+        const auto name = current->path().filename().string();
+        if (const auto location = parse_run_name(name);
+            location && location->generation != keep &&
+            std::find(generations.begin(), generations.end(), location->generation) ==
+                generations.end()) {
+            generations.push_back(location->generation);
+        }
+    }
+    for (const auto generation : generations) {
+        erase_generation(directory, generation, metrics);
+    }
+}
+
+// Reopens the durable frontier: verifies every run of the checkpointed generation and
+// discards every half-round artifact beyond it. The checkpoint itself is the authority
+// for which generation is complete, so partial outputs can never cover its inputs.
+std::pmr::vector<RunDescriptor> recover_frontier(const fs::path& directory, const BoundWindow& bound,
+                                                 const JobIdentity& identity,
+                                                 Metrics& metrics, const Hooks* hooks) {
+    const auto checkpoint = read_checkpoint(directory, identity, hooks, metrics);
+    if (!checkpoint) {
+        throw FormatError("sort workspace has no durable round checkpoint");
+    }
+    std::pmr::vector<RunDescriptor> frontier(std::pmr::new_delete_resource());
+    for (std::uint64_t ordinal = 0; ordinal < checkpoint->runs; ++ordinal) {
+        frontier.push_back(open_run(directory, checkpoint->round, ordinal, bound, identity,
+                                    hooks, metrics));
+    }
+    erase_other_generations(directory, checkpoint->round, metrics);
+    erase_file(checkpoint_stage_path(directory), &metrics);
+    sync_directory(directory);
+    return frontier;
+}
+
+void publish_round(const fs::path& directory, std::uint64_t round,
+                   std::span<const RunDescriptor> targets, std::uint64_t source_generation,
+                   const JobIdentity& identity, Metrics& metrics, const Hooks* hooks) {
+    // All target runs are already synced and CRC-verified by their writers/order checks.
+    publish_checkpoint(directory, {identity, round, static_cast<std::uint64_t>(targets.size())},
+                       metrics, hooks);
+    // Only after the new frontier is durable may the previous round's runs be overwritten.
+    erase_generation(directory, source_generation, metrics);
+    sync_directory(directory);
 }
 
 struct MergeHead {
@@ -393,6 +590,8 @@ RunDescriptor merge_runs(const fs::path& directory, std::span<const RunDescripto
     if (expected != writer.descriptor().rows) {
         throw FormatError("merge lost input rows");
     }
+    fire(hooks, Event::merge_run_synced, run_path(directory, generation, ordinal), ordinal,
+         generation);
     return {generation, ordinal, expected};
 }
 
@@ -406,6 +605,51 @@ fs::path catalog_path(const fs::path& directory) {
 
 fs::path sort_directory(const fs::path& directory) {
     return directory / "runs";
+}
+
+fs::path round_checkpoint_path(const fs::path& directory) {
+    return directory / "checkpoint.wkp";
+}
+
+namespace {
+
+// Counts the durable initial runs (generation 0, ordinals 0..N-1) left by an attempt
+// that stopped before the initial-round checkpoint was published.
+std::uint64_t durable_initial_runs(const fs::path& directory) {
+    std::uint64_t ordinal = 0;
+    while (fs::exists(run_path(directory, 0, ordinal))) {
+        ++ordinal;
+    }
+    return ordinal;
+}
+
+} // namespace
+
+// Rolls a preparing job's sort workspace back to its last fully checkpointed round.
+// Half-round target runs and their staging indexes are removed; the checkpointed inputs
+// stay. With no checkpoint, only the generation-0 initial runs survive. Called while the
+// writer lock is held, before the ordering pass reopens the workspace.
+void rollback_sort_workspace(const fs::path& job_directory, const BoundWindow& bound,
+                             const JobIdentity& identity, Metrics& metrics, const Hooks* hooks) {
+    const auto directory = sort_directory(job_directory);
+    if (!fs::is_directory(directory)) {
+        return;
+    }
+    if (const auto checkpoint = read_checkpoint(directory, identity, hooks, metrics)) {
+        // Validate every checkpointed run before trusting the frontier, then remove
+        // every other generation (half-round targets above and stale sources below).
+        for (std::uint64_t ordinal = 0; ordinal < checkpoint->runs; ++ordinal) {
+            open_run(directory, checkpoint->round, ordinal, bound, identity, hooks, metrics);
+        }
+        erase_other_generations(directory, checkpoint->round, metrics);
+        erase_file(checkpoint_stage_path(directory), &metrics);
+        sync_directory(directory);
+        return;
+    }
+    // No complete merge round: keep the durable initial runs, drop every later artifact.
+    erase_other_generations(directory, 0, metrics);
+    erase_file(checkpoint_stage_path(directory), &metrics);
+    sync_directory(directory);
 }
 
 OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_directory,
@@ -422,30 +666,73 @@ OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_d
     } else {
         const auto directory = sort_directory(job_directory);
         fs::create_directory(directory);
-        auto count = make_runs(scan, directory, bound, identity, plan, expected_rows, budget,
+
+        // RunDescriptor lists are small, fixed-size metadata (one entry per durable
+        // run); they live on the default heap rather than the bounded operator account,
+        // whose limit is reserved for page buffers, merge heaps and scan/sort working set.
+        std::pmr::vector<RunDescriptor> frontier(std::pmr::new_delete_resource());
+        if (const auto checkpoint = read_checkpoint(directory, identity, hooks, metrics)) {
+            // Resume at the last fully verified merge round. Half-round targets beyond
+            // the checkpoint are discarded and never enter the recovered frontier.
+            auto recovered = recover_frontier(directory, bound, identity, metrics, hooks);
+            frontier.assign(recovered.begin(), recovered.end());
+            round = checkpoint->round;
+            metrics.initial_runs = 0;
+            for (const auto& run : frontier) {
+                if (run.generation == 0) {
+                    ++metrics.initial_runs;
+                }
+            }
+        } else {
+            // No complete round yet. Reuse any initial runs already durable and only
+            // scan the remaining original rows instead of regenerating every run.
+            const auto reusable = durable_initial_runs(directory);
+            erase_other_generations(directory, 0, metrics);
+            erase_file(checkpoint_stage_path(directory), &metrics);
+            auto produced = make_initial_runs(scan, directory, bound, identity, plan, expected_rows,
+                                              reusable, budget, metrics, hooks);
+            frontier.assign(produced.begin(), produced.end());
+            // The initial set is the first complete round and the first recovery frontier.
+            publish_checkpoint(directory, {identity, 0, static_cast<std::uint64_t>(frontier.size())},
                                metrics, hooks);
-        while (count > 1) {
-            std::uint64_t next = 0;
-            for (std::uint64_t offset = 0; offset < count; ++next) {
-                const auto group = std::min<std::uint64_t>(count - offset, plan.fan_in);
-                std::pmr::vector<RunDescriptor> sources(&budget);
+            sync_directory(directory);
+        }
+
+        while (frontier.size() > 1) {
+            const auto source_generation = round;
+            const auto target_generation = checked_add(round, 1);
+            std::pmr::vector<RunDescriptor> targets(std::pmr::new_delete_resource());
+            for (std::uint64_t offset = 0; offset < frontier.size();) {
+                const auto group = std::min<std::uint64_t>(frontier.size() - offset, plan.fan_in);
+                std::pmr::vector<RunDescriptor> sources(std::pmr::new_delete_resource());
                 sources.reserve(as_size(group));
                 for (std::uint64_t pos = offset; pos < offset + group; ++pos) {
-                    sources.push_back(open_run(directory, round, pos, bound, identity, hooks, metrics));
+                    sources.push_back(frontier[as_size(pos)]);
                 }
-                merge_runs(directory, sources, next, bound, identity, plan, budget, metrics, hooks);
-                for (const auto& source : sources) {
-                    erase_run(directory, source.generation, source.ordinal, metrics);
-                }
+                // One bounded merge group becomes a single target run. The sources stay
+                // on disk until the whole round is checkpointed, so a stop inside the
+                // group only loses its target.
+                targets.push_back(merge_runs(directory, sources, targets.size(), bound, identity,
+                                             plan, budget, metrics, hooks));
                 offset += group;
             }
-            count = next;
-            ++round;
+            // Every target run is durable before this checkpoint makes the round the
+            // new recovery frontier; only then are the source runs removed.
+            publish_round(directory, target_generation, targets, source_generation, identity,
+                          metrics, hooks);
+            frontier = std::move(targets);
+            round = target_generation;
             ++metrics.merge_rounds;
         }
-        const auto final_run = open_run(directory, round, 0, bound, identity, hooks, metrics);
+
+        const auto final_run = frontier.front();
+        if (final_run.generation != round) {
+            throw FormatError("final sort run does not match the checkpointed merge frontier");
+        }
         materialize(directory, final_run, files, bound, identity, plan, budget, metrics, hooks);
-        erase_run(directory, final_run.generation, final_run.ordinal, metrics);
+        erase_generation(directory, final_run.generation, metrics);
+        erase_file(round_checkpoint_path(directory), &metrics);
+        erase_file(checkpoint_stage_path(directory), &metrics);
         fs::remove(directory);
     }
     sync_directory(job_directory);

@@ -12,6 +12,9 @@ public:
                   const Hooks* hooks, Metrics& metrics, Budget& budget);
 
     std::optional<ColumnBatch> next(std::uint32_t limit);
+    // Advances past already-persisted input rows without projecting their payloads.
+    // Only batch descriptors are consumed; rows before the target are never re-read.
+    void skip_to(RowOrdinal target);
     void require_end();
     RowOrdinal position() const noexcept { return position_; }
 

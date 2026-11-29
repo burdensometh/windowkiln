@@ -140,23 +140,6 @@ void replace_manifest(const fs::path& root, const Manifest& manifest, Metrics& m
     remove_temporary(&metrics, prior);
 }
 
-void erase_sort_workspace(const fs::path& root, Metrics& metrics) {
-    const auto runs = sort_directory(root);
-    if (fs::is_directory(runs)) {
-        for (const auto& entry : fs::directory_iterator(runs)) {
-            if (!entry.is_regular_file()) {
-                throw FormatError("unexpected nested entry in run workspace");
-            }
-            erase_file(entry.path(), &metrics);
-        }
-        fs::remove(runs);
-    }
-    for (const auto& path : {ordered_path(root), catalog_path(root)}) {
-        erase_file(path, &metrics);
-        erase_file(path.string() + ".index-stage", &metrics);
-    }
-}
-
 } // namespace
 
 std::string_view phase_name(Phase phase) {
@@ -259,7 +242,13 @@ BoundWindow read_job_spec(const fs::path& root, const Manifest& manifest,
 void discard_unpublished(const fs::path& root, const Manifest& manifest, Metrics& metrics) {
     erase_file(staged_manifest_path(root), &metrics);
     if (manifest.phase == Phase::preparing) {
-        erase_sort_workspace(root, metrics);
+        // The durable run frontier under runs/ is retained and reconciled by the
+        // ordering pass: rollback_sort_workspace() drops only half-round artifacts so
+        // the resume continues from the last fully verified merge round.
+        for (const auto& path : {ordered_path(root), catalog_path(root)}) {
+            erase_file(path, &metrics);
+            erase_file(path.string() + ".index-stage", &metrics);
+        }
     }
     if (manifest.phase == Phase::ordered) {
         const auto generation = checked_add(manifest.generation, 1);

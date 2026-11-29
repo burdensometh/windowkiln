@@ -50,6 +50,12 @@ The WKO1 catalog has ordinal 0, generation 1 and capacity 32. Each 32-byte catal
 
 WKOUT1 uses partition ordinal and commit generation. The resulting column order, widths and validity follow the bound output schema. Receipt coordinates, counts, and rankings are required u64. Key and projected input values follow their input int64 nullability. SUM uses nullable signed 16-byte values. Each page carries the actual number of rows and encodes each bitmap for that count, including a short last page. The first row in the page index is local to its segment.
 
+## WKPC1 merge round checkpoint
+
+`runs/checkpoint.wkp` is a 168-byte file that marks one fully verified external-sort frontier while the job is still PREPARING. It reuses the common binary header with the ASCII tag `WKPC1` and header size 168. Input, specification, and comparator SHA-256 occupy offsets 16, 48 and 80. The checkpointed run generation (the merge round, zero for the initial runs) is a u64 at 112, and the number of durable runs in that generation, numbered `0..runs-1`, is a u64 at 120. Bytes 128–163 are reserved zero and offset 164 holds the header CRC.
+
+A checkpoint is written through `checkpoint.wkp.stage`, synced and atomically renamed, so a torn checkpoint never replaces the prior one. It is published only after every target run of the round is durable and CRC-validated. Source runs of earlier generations are retired only after the checkpoint is durable. Runs named `<generation>-<ordinal>.wkr` whose generation differs from the checkpoint are never merge inputs: higher generations are half-round targets and lower generations are stale sources, both removed on reopen. With no checkpoint, only generation-0 initial runs are retained, and any later artifacts are discarded. The checkpoint and all run files are deleted once the ordered files are published.
+
 ## WKM1 manifest and prefix journal
 
 The 320-byte `manifest.wkm` records the following fields.

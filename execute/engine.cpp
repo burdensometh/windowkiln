@@ -210,13 +210,17 @@ RunReport run_or_resume(const fs::path& input, const fs::path& job, WindowSpec s
     if (resume) {
         record_space(job, metrics);
         report.resumed_at = manifest.committed;
-        read_job_spec(job, manifest, options.hooks, metrics);
+        const auto bound = read_job_spec(job, manifest, options.hooks, metrics);
         if (manifest.phase != Phase::preparing) {
             const auto started = Clock::now();
             OpenOrder order(job, manifest, bound, memory, metrics, options.hooks);
             order.verify(manifest);
             read_prefix(job, manifest, bound, order, memory, metrics, options.hooks);
             metrics.verify_ns = elapsed(started);
+        } else {
+            // Reconcile the durable sort workspace to its last complete merge round so
+            // half-round artifacts can never be reused as merge inputs on this attempt.
+            rollback_sort_workspace(job, bound, manifest.identity, metrics, options.hooks);
         }
         discard_unpublished(job, manifest, metrics);
     } else {

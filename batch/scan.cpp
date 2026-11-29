@@ -52,6 +52,20 @@ std::optional<ColumnBatch> ProjectedScan::next(std::uint32_t limit) {
     return result;
 }
 
+void ProjectedScan::skip_to(RowOrdinal target) {
+    if (target < position_ || target > expected_rows_) {
+        throw std::invalid_argument("projected scan skip target is outside its extent");
+    }
+    while (position_ < target) {
+        if (!find_nonempty_batch()) {
+            throw FormatError("input ended before the scan could reach its durable frontier");
+        }
+        const auto advance = std::min<std::uint64_t>(batch_->rows - offset_, target - position_);
+        offset_ += static_cast<std::uint32_t>(advance);
+        position_ += advance;
+    }
+}
+
 void ProjectedScan::require_end() {
     if (find_nonempty_batch()) {
         throw FormatError("input has rows beyond the prepared projection");

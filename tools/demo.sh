@@ -43,6 +43,21 @@ grep -q '"phase":"PREPARING","generation":0' "$work/before-order.json"
     > "$work/initial-run-pages.ndjson"
 tail -n 1 "$work/initial-run-pages.ndjson"
 
+# External-sort recovery: stop after only the first target run of the second merge
+# round. The checkpoint must keep the first complete round as the recovery frontier.
+stop_at "$wk" run --job "$work/merge-cut" "${native[@]}" "${tight[@]}" \
+    --stop-after merge-run:0:2
+test -f "$work/merge-cut/runs/2-0.wkr"
+test -f "$work/merge-cut/runs/checkpoint.wkp"
+test ! -e "$work/merge-cut/rows.wko"
+"$wk" resume --job "$work/merge-cut" "${native[@]}" "${tight[@]}" \
+    | tee "$work/merge-cut-resume.json"
+grep -q '"initial_runs":0' "$work/merge-cut-resume.json"
+"$wk" export --job "$work/merge-cut" --output "$work/merge-cut.csv" --require-complete \
+    > /dev/null
+cmp -- "$work/spill.csv" "$work/merge-cut.csv"
+test ! -e "$work/merge-cut/runs"
+
 stop_at "$wk" run --job "$work/recovery" "${native[@]}" "${tight[@]}" --stop-after output:1
 "$wk" inspect --job "$work/recovery" --verify --partitions | tee "$work/before-replace.ndjson"
 grep -q '"phase":"ORDERED","generation":2' "$work/before-replace.ndjson"

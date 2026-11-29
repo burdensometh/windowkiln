@@ -47,6 +47,11 @@ public:
     fs::path path;
 };
 
+Digest sha256_file(const fs::path& path) {
+    File file(path, File::Mode::read);
+    return hash_file(file);
+}
+
 struct InputRow {
     Cell p;
     Cell k;
@@ -408,6 +413,28 @@ void fault_child(const fs::path& input, const fs::path& job, const WindowSpec& s
     wait_child(child);
 }
 
+void fault_child_generation(const fs::path& input, const fs::path& job, const WindowSpec& spec,
+                            RunOptions options, Event cut, std::uint64_t ordinal,
+                            std::uint64_t generation, bool resume) {
+    const auto child = ::fork();
+    if (child == 0) {
+        Hooks hooks;
+        hooks.event = [&](const EventInfo& info) {
+            if (info.event == cut && info.ordinal == ordinal && info.generation == generation) {
+                ::_exit(86);
+            }
+        };
+        options.hooks = &hooks;
+        try {
+            run_or_resume(input, job, spec, options, resume);
+        } catch (...) {
+            ::_exit(91);
+        }
+        ::_exit(92);
+    }
+    wait_child(child);
+}
+
 void recovery_cuts() {
     TestDirectory temp;
     constexpr std::size_t pieces[] = {13, 23, 151};
@@ -481,6 +508,109 @@ void recovery_cuts() {
           finished.manifest.prefix_digest == resumed.manifest.prefix_digest, "complete resume advanced");
 }
 
+std::vector<std::string> workspace_entries(const fs::path& job) {
+    std::vector<std::string> names;
+    const auto runs = sort_directory(job);
+    if (!fs::is_directory(runs)) {
+        return names;
+    }
+    for (const auto& entry : fs::directory_iterator(runs)) {
+        names.push_back(entry.path().filename().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// External sorting must resume at the last fully verified merge round: a half-round
+// target never becomes an input, the initial runs are reused without re-reading their
+// original rows, and every interrupted plan still yields the independent stable sort.
+void merge_round_recovery() {
+    TestDirectory temp;
+    constexpr std::size_t pieces[] = {13, 23, 151};
+    auto data = dataset(803);
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    auto spec = window();
+    auto options = plan(7, spec, true);
+    const auto expected = oracle(data, spec);
+
+    // Reference uninterrupted external run, used for byte-identical comparisons.
+    const auto reference_job = temp.path / "reference";
+    const auto reference = run_or_resume(input, reference_job, spec, options);
+    check(reference.manifest.initial_runs >= 3 && reference.manifest.merge_rounds >= 2,
+          "workload needs several initial runs and merge rounds");
+    const auto reference_csv = temp.path / "reference.csv";
+    export_committed(reference_job, reference_csv, options, true);
+
+    // Case 1: stop after only the first target run of merge generation 2 is synced.
+    // The checkpoint must still describe the generation-1 frontier.
+    const auto half = temp.path / "half-round";
+    fault_child_generation(input, half, spec, options, Event::merge_run_synced, 0, 2, false);
+    auto state = inspect_job(half, options, true).manifest;
+    check(state.phase == Phase::preparing && state.generation == 0,
+          "half merge round must stay unpublished");
+    auto entries = workspace_entries(half);
+    check(std::find(entries.begin(), entries.end(), "2-0.wkr") != entries.end() &&
+          std::find(entries.begin(), entries.end(), "checkpoint.wkp") != entries.end(),
+          "half-round target and round checkpoint coexist");
+    {
+        File checkpoint(sort_directory(half) / "checkpoint.wkp", File::Mode::read);
+        std::array<Byte, 168> bytes{};
+        checkpoint.read_exact(0, bytes);
+        const auto round = load_le<std::uint64_t>(bytes, 112);
+        const auto runs = load_le<std::uint64_t>(bytes, 120);
+        check(round == 1 && runs >= 2, "checkpoint keeps the prior complete round");
+    }
+
+    auto resumed = run_or_resume(input, half, spec, options, true);
+    check(resumed.metrics.initial_runs == 0, "resume reused runs instead of rebuilding them");
+    check(resumed.metrics.merge_rounds == reference.manifest.merge_rounds - 1,
+          "resume continued from the checkpointed round, not the start");
+    check(resumed.metrics.peak_memory_bytes <= options.memory_bytes, "resume exceeded memory limit");
+    verify_oracle(half, options, expected);
+    const auto half_csv = temp.path / "half.csv";
+    export_committed(half, half_csv, options, true);
+    check(sha256_file(reference_csv) == sha256_file(half_csv),
+          "half-round resume differs from the uninterrupted sort");
+
+    // Case 2: stop while initial runs are still being produced (no checkpoint yet).
+    const auto early = temp.path / "early";
+    fault_child(input, early, spec, options, Event::initial_run_synced, 1);
+    entries = workspace_entries(early);
+    check(std::find(entries.begin(), entries.end(), "0-0.wkr") != entries.end() &&
+          std::find(entries.begin(), entries.end(), "0-1.wkr") != entries.end() &&
+          std::find(entries.begin(), entries.end(), "checkpoint.wkp") == entries.end(),
+          "partial initial runs are durable without a round checkpoint");
+    auto early_resume = run_or_resume(input, early, spec, options, true);
+    check(early_resume.manifest.initial_runs == reference.manifest.initial_runs,
+          "resume completed the deterministic initial run set");
+    check(early_resume.manifest.merge_rounds == reference.manifest.merge_rounds,
+          "resume ran the full merge ladder after reusing initial runs");
+    verify_oracle(early, options, expected);
+    const auto early_csv = temp.path / "early.csv";
+    export_committed(early, early_csv, options, true);
+    check(sha256_file(reference_csv) == sha256_file(early_csv),
+          "initial-run resume differs from the uninterrupted sort");
+
+    // Case 3: chain two interruptions across different rounds, then finish.
+    const auto chained = temp.path / "chained";
+    fault_child_generation(input, chained, spec, options, Event::merge_run_synced, 0, 1, false);
+    fault_child_generation(input, chained, spec, options, Event::merge_run_synced, 0, 2, true);
+    entries = workspace_entries(chained);
+    check(std::none_of(entries.begin(), entries.end(),
+                       [](const std::string& name) { return name.rfind("0-", 0) == 0; }),
+          "rollback retired stale source generations from the workspace");
+    auto chained_resume = run_or_resume(input, chained, spec, options, true);
+    check(chained_resume.metrics.initial_runs == 0 &&
+              chained_resume.manifest.phase == Phase::complete,
+          "chained resume reused the frontier and completed");
+    verify_oracle(chained, options, expected);
+    const auto chained_csv = temp.path / "chained.csv";
+    export_committed(chained, chained_csv, options, true);
+    check(sha256_file(reference_csv) == sha256_file(chained_csv),
+          "chained resume differs from the uninterrupted sort");
+}
+
 void flip_byte(const fs::path& path, std::uint64_t offset) {
     File file(path, File::Mode::update);
     std::array<Byte, 1> byte{};
@@ -544,6 +674,7 @@ int main() {
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
+        std::pair{"merge_round_recovery", &merge_round_recovery},
         std::pair{"checksum_and_empty", &checksum_and_empty}
     };
     unsigned fail = 0;

@@ -85,6 +85,9 @@ OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_d
                                    const SortPlan& plan, std::uint64_t expected_rows, Budget& budget,
                                    Metrics& metrics, const Hooks* hooks);
 
+void rollback_sort_workspace(const fs::path& job_directory, const BoundWindow& bound,
+                             const JobIdentity& identity, Metrics& metrics, const Hooks* hooks);
+
 class OrderedReader {
 public:
     OrderedReader(const fs::path& path, const BoundWindow& bound, const JobIdentity& identity,
@@ -120,5 +123,6 @@ private:
 fs::path ordered_path(const fs::path& directory);
 fs::path catalog_path(const fs::path& directory);
 fs::path sort_directory(const fs::path& directory);
+fs::path round_checkpoint_path(const fs::path& directory);
 
 } // namespace wk

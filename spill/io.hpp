@@ -34,6 +34,8 @@ private:
 
 enum class Event {
     initial_run_synced,
+    merge_run_synced,
+    merge_round_synced,
     order_files_synced,
     output_synced,
     prefix_synced,

@@ -19,8 +19,10 @@ constexpr std::string_view help = R"(WindowKiln v1
   wk inspect --job DIR --run FILE [--pages] [--memory-bytes N]
   wk export  --job DIR --output FILE [--require-complete] [--memory-bytes N]
 
-Events are initial-run, order-files, output, prefix, and manifest. N is the zero-based
-run or partition ordinal (the merge round for order-files). A stop exits 86.
+Events are initial-run, merge-run, merge-round, order-files, output, prefix, and manifest.
+N is the zero-based run or partition ordinal (the merge round for merge-round and
+order-files). merge-run additionally accepts EVENT:N:GENERATION to select a specific
+merge generation. A stop exits 86.
 Inspect emits one JSON line per requested partition or page before its summary.
 )";
 
@@ -107,6 +109,12 @@ Event parse_event(std::string_view name) {
     if (name == "initial-run") {
         return Event::initial_run_synced;
     }
+    if (name == "merge-run") {
+        return Event::merge_run_synced;
+    }
+    if (name == "merge-round") {
+        return Event::merge_round_synced;
+    }
     if (name == "order-files") {
         return Event::order_files_synced;
     }
@@ -126,10 +134,21 @@ Hooks stop_hook(std::string_view argument) {
     const auto colon = argument.find(':');
     const auto name = argument.substr(0, colon);
     const auto event = parse_event(name);
-    const auto ordinal = colon == argument.npos ? 0 : number<std::uint64_t>(argument.substr(colon + 1));
+    std::uint64_t ordinal = 0;
+    std::optional<std::uint64_t> generation;
+    if (colon != argument.npos) {
+        const auto selector = argument.substr(colon + 1);
+        const auto inner = selector.find(':');
+        ordinal = number<std::uint64_t>(inner == selector.npos ? selector
+                                                                : selector.substr(0, inner));
+        if (inner != selector.npos) {
+            generation = number<std::uint64_t>(selector.substr(inner + 1));
+        }
+    }
     Hooks hooks;
-    hooks.event = [event, ordinal, name](const EventInfo& info) {
-        if (info.event == event && info.ordinal == ordinal) {
+    hooks.event = [event, ordinal, generation, name](const EventInfo& info) {
+        if (info.event == event && info.ordinal == ordinal &&
+            (!generation || *generation == info.generation)) {
             std::cerr << "stopped after " << name << " ordinal=" << ordinal
                       << " generation=" << info.generation << " path=" << info.path << '\n';
             ::_exit(86);
