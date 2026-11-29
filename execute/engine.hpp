@@ -17,6 +17,11 @@ struct RunOptions {
     std::size_t memory_bytes = default_memory_bytes;
     std::optional<std::uint32_t> page_rows;
     std::uint32_t fan_in = 0;
+    // Upper bound on logical bytes stored under the job directory, covering both
+    // bytes already present in an existing job and staging files that grow during
+    // a run. Writes reserve space before touching disk, so the physical footprint
+    // never passes the cap. Reads are never constrained. Defaults to unlimited.
+    std::uint64_t temp_bytes = unlimited_temporary_bytes;
     const Hooks* hooks = nullptr;
 };
 

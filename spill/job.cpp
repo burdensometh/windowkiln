@@ -332,8 +332,8 @@ void commit_partition(const fs::path& root, Manifest& manifest, const Partition&
     if (journal.size() != offset) {
         throw FormatError("prefix journal contains an unexpected suffix");
     }
+    reserve_temporary(&metrics, bytes.size());
     journal.write_exact(offset, bytes);
-    add_temporary(&metrics, bytes.size());
     journal.sync();
     fire(hooks, Event::prefix_synced, journal_path(root), partition.ordinal, generation);
 

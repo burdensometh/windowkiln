@@ -191,6 +191,7 @@ PreparedWindow prepare_window(const fs::path& input, WindowSpec spec, const Hook
 RunReport run_or_resume(const fs::path& input, const fs::path& job, WindowSpec spec,
                         const RunOptions& options, bool resume) {
     RunReport report{};
+    report.metrics.temporary_limit_bytes = options.temp_bytes;
     auto prepared = prepare_window(input, std::move(spec), options.hooks, &report.metrics);
     const auto& bound = prepared.window;
     if (!resume) {
@@ -219,6 +220,16 @@ RunReport run_or_resume(const fs::path& input, const fs::path& job, WindowSpec s
             metrics.verify_ns = elapsed(started);
         }
         discard_unpublished(job, manifest, metrics);
+        // After unreferenced staging is gone, the remaining footprint is the
+        // published order plus prefix. The quota must cover it before new writes
+        // are allowed to grow staging files again.
+        if (metrics.temporary_limit_bytes != unlimited_temporary_bytes &&
+            metrics.temporary_bytes > metrics.temporary_limit_bytes) {
+            throw BudgetError("published job occupies " +
+                              std::to_string(metrics.temporary_bytes) +
+                              " temporary bytes, above the configured limit of " +
+                              std::to_string(metrics.temporary_limit_bytes));
+        }
     } else {
         manifest = create_job(job, bound, prepared.identity, prepared.input.bytes,
                               prepared.input.rows, report.plan.page_rows, metrics);

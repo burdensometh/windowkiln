@@ -81,6 +81,13 @@ std::string metrics_json(const Metrics& m) {
         << ",\"bytes_written\":" << m.bytes_written
         << ",\"temporary_bytes\":" << m.temporary_bytes
         << ",\"peak_temporary_bytes\":" << m.peak_temporary_bytes
+        << ",\"temporary_limit_bytes\":";
+    if (m.temporary_limit_bytes == unlimited_temporary_bytes) {
+        out << "null";
+    } else {
+        out << m.temporary_limit_bytes;
+    }
+    out
         << ",\"order_ns\":" << m.order_ns
         << ",\"evaluate_ns\":" << m.evaluate_ns
         << ",\"verify_ns\":" << m.verify_ns
@@ -257,9 +264,9 @@ Digest hash_file(const File& file) {
 }
 
 void write_durable(const fs::path& path, std::span<const Byte> bytes, Metrics* metrics) {
+    reserve_temporary(metrics, bytes.size());
     File file(path, File::Mode::create, nullptr, metrics);
     file.write_exact(0, bytes);
-    add_temporary(metrics, bytes.size());
     file.sync();
 }
 
@@ -316,12 +323,21 @@ void record_space(const fs::path& root, Metrics& metrics) {
     metrics.peak_temporary_bytes = std::max(metrics.peak_temporary_bytes, metrics.temporary_bytes);
 }
 
-void add_temporary(Metrics* metrics, std::uint64_t bytes) {
-    if (metrics) {
-        metrics->temporary_bytes = checked_add(metrics->temporary_bytes, bytes);
-        metrics->peak_temporary_bytes = std::max(metrics->peak_temporary_bytes,
-                                                 metrics->temporary_bytes);
+void reserve_temporary(Metrics* metrics, std::uint64_t bytes) {
+    if (!metrics) {
+        return;
     }
+    const auto next = checked_add(metrics->temporary_bytes, bytes);
+    if (metrics->temporary_limit_bytes != unlimited_temporary_bytes &&
+        next > metrics->temporary_limit_bytes) {
+        throw BudgetError("temporary-disk quota exhausted: current " +
+                          std::to_string(metrics->temporary_bytes) + " bytes, requested " +
+                          std::to_string(bytes) + ", limit " +
+                          std::to_string(metrics->temporary_limit_bytes));
+    }
+    metrics->temporary_bytes = next;
+    metrics->peak_temporary_bytes = std::max(metrics->peak_temporary_bytes,
+                                             metrics->temporary_bytes);
 }
 
 void remove_temporary(Metrics* metrics, std::uint64_t bytes) {

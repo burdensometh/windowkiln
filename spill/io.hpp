@@ -63,6 +63,8 @@ struct Hooks {
     std::function<ReadDirective(const ReadRequest&)> read;
 };
 
+constexpr std::uint64_t unlimited_temporary_bytes = std::numeric_limits<std::uint64_t>::max();
+
 struct Metrics {
     std::uint64_t in_memory_rows = 0;
     std::uint64_t initial_runs = 0;
@@ -77,6 +79,7 @@ struct Metrics {
     std::uint64_t bytes_written = 0;
     std::uint64_t temporary_bytes = 0;
     std::uint64_t peak_temporary_bytes = 0;
+    std::uint64_t temporary_limit_bytes = unlimited_temporary_bytes;
     std::uint64_t order_ns = 0;
     std::uint64_t evaluate_ns = 0;
     std::uint64_t verify_ns = 0;
@@ -117,7 +120,10 @@ void write_durable(const fs::path& path, std::span<const Byte> bytes, Metrics* m
 void fire(const Hooks* hooks, Event event, const fs::path& path,
           std::uint64_t ordinal, std::uint64_t generation);
 void record_space(const fs::path& root, Metrics& metrics);
-void add_temporary(Metrics* metrics, std::uint64_t bytes);
+// Reserves bytes against the job's temporary-disk limit before the caller writes
+// them. Throws BudgetError when the reservation would exceed the limit, so the
+// physical footprint under the job directory never passes the configured cap.
+void reserve_temporary(Metrics* metrics, std::uint64_t bytes);
 void remove_temporary(Metrics* metrics, std::uint64_t bytes);
 void erase_file(const fs::path& path, Metrics* metrics = nullptr);
 

@@ -490,6 +490,97 @@ void flip_byte(const fs::path& path, std::uint64_t offset) {
     file.sync();
 }
 
+std::uint64_t job_bytes(const fs::path& root) {
+    std::uint64_t total = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file()) {
+            total += entry.file_size();
+        }
+    }
+    return total;
+}
+
+void temporary_quota() {
+    TestDirectory temp;
+    const auto data = dataset(803);
+    constexpr std::size_t pieces[] = {13, 23, 151};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    const auto spec = window();
+    const auto options = plan(7, spec, true);
+
+    // A reference run establishes the byte footprint and merge/evaluate peak.
+    const auto reference_job = temp.path / "reference";
+    const auto reference = run_or_resume(input, reference_job, spec, options);
+    const auto expected = export_committed(reference_job, temp.path / "reference.csv", options, true);
+    check(reference.metrics.temporary_limit_bytes == unlimited_temporary_bytes,
+          "unlimited run reported a quota");
+    check(job_bytes(reference_job) == reference.metrics.temporary_bytes,
+          "temporary accounting differs from the job directory");
+    check(reference.metrics.peak_temporary_bytes >= reference.metrics.temporary_bytes,
+          "peak temporary bytes omit the final footprint");
+
+    // A quota one byte under the peak fails during merge or evaluation, and the
+    // physical footprint never passes the configured cap.
+    auto tight = options;
+    tight.temp_bytes = reference.metrics.peak_temporary_bytes - 1;
+    const auto limited_job = temp.path / "limited";
+    rejects<BudgetError>([&] { run_or_resume(input, limited_job, spec, tight); },
+                         "temporary-disk quota");
+    check(job_bytes(limited_job) <= tight.temp_bytes, "quota failure crossed the disk cap");
+
+    // Publish a prefix, then exhaust the quota on a resume.
+    const auto stopped_job = temp.path / "stopped";
+    fault_child(input, stopped_job, spec, options, Event::manifest_synced, 1);
+    const auto published = inspect_job(stopped_job, options, true).manifest;
+    check(published.committed >= 1 && published.committed < published.partitions,
+          "stop did not leave a partial prefix");
+    const auto prefix_before =
+        export_committed(stopped_job, temp.path / "prefix-before.csv", options);
+
+    // A quota below the existing footprint is rejected before any new write.
+    auto below = options;
+    below.temp_bytes = job_bytes(stopped_job) - 1;
+    rejects<BudgetError>([&] { run_or_resume(input, stopped_job, spec, below, true); },
+                         "published job occupies");
+    check(job_bytes(stopped_job) <= below.temp_bytes + 1, "rejected resume grew the job");
+
+    // A quota that admits the footprint but not the next result segment fails
+    // while the result staging file grows.
+    auto mid = options;
+    mid.temp_bytes = job_bytes(stopped_job) + 4000;
+    rejects<BudgetError>([&] { run_or_resume(input, stopped_job, spec, mid, true); },
+                         "temporary-disk quota");
+    check(job_bytes(stopped_job) <= mid.temp_bytes, "result quota failure crossed the cap");
+
+    // With the quota exhausted, read-only entry points still return the original
+    // published prefix byte for byte and its digest.
+    const auto prefix_after =
+        export_committed(stopped_job, temp.path / "prefix-after.csv", options);
+    check(prefix_before.result_digest == prefix_after.result_digest &&
+              prefix_before.rows == prefix_after.rows &&
+              prefix_before.bytes == prefix_after.bytes,
+          "read-only export changed after quota exhaustion");
+    check(inspect_job(stopped_job, options, true).manifest.prefix_digest ==
+              published.prefix_digest,
+          "read-only inspect changed the published prefix");
+
+    // Raising the quota and resuming fills only the missing partitions and yields
+    // the same CSV as the unlimited run.
+    auto raised = options;
+    raised.temp_bytes = reference.metrics.peak_temporary_bytes;
+    const auto resumed = run_or_resume(input, stopped_job, spec, raised, true);
+    check(resumed.resumed_at == published.committed && resumed.manifest.phase == Phase::complete &&
+              resumed.metrics.initial_runs == 0,
+          "raised quota did not resume from the first missing partition");
+    check(job_bytes(stopped_job) <= raised.temp_bytes, "completed resume crossed the raised cap");
+    const auto final_export =
+        export_committed(stopped_job, temp.path / "final.csv", raised, true);
+    check(final_export.result_digest == expected.result_digest,
+          "raised-quota CSV differs from the unlimited run");
+    verify_oracle(stopped_job, raised, oracle(data, spec));
+}
+
 void checksum_and_empty() {
     TestDirectory temp;
     const auto data = dataset(809);
@@ -544,6 +635,7 @@ int main() {
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
+        std::pair{"temporary_quota", &temporary_quota},
         std::pair{"checksum_and_empty", &checksum_and_empty}
     };
     unsigned fail = 0;

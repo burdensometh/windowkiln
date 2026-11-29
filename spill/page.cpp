@@ -99,8 +99,8 @@ PageWriter::PageWriter(const fs::path& path, PageDescriptor descriptor, Metrics*
     if (descriptor_.rows || descriptor_.pages || descriptor_.index_offset) {
         throw std::logic_error("page writer requires an empty descriptor");
     }
+    reserve_temporary(metrics_, paged_header_bytes);
     output_.write_exact(0, header_for(descriptor_));
-    add_temporary(metrics_, paged_header_bytes);
 }
 
 PageWriter::~PageWriter() {
@@ -119,10 +119,9 @@ void PageWriter::append(std::uint32_t rows, std::span<const Byte> payload) {
         throw std::logic_error("invalid page append or append after short page");
     }
     const PageIndex entry{descriptor_.rows, offset_, payload.size(), rows, Crc32::of(payload)};
+    reserve_temporary(metrics_, checked_add(payload.size(), page_index_bytes));
     output_.write_exact(offset_, payload);
-    add_temporary(metrics_, payload.size());
     index_.write_exact(checked_mul(descriptor_.pages, page_index_bytes), encode_index(entry));
-    add_temporary(metrics_, page_index_bytes);
     descriptor_.rows = checked_add(descriptor_.rows, rows);
     ++descriptor_.pages;
     offset_ = checked_add(offset_, payload.size());
@@ -140,8 +139,8 @@ void PageWriter::finish() {
         auto bytes = std::span(buffer).first(as_size(std::min<std::uint64_t>(index_length - read,
                                                                            buffer.size())));
         index_.read_exact(read, bytes);
+        reserve_temporary(metrics_, bytes.size());
         output_.write_exact(offset_, bytes);
-        add_temporary(metrics_, bytes.size());
         read += bytes.size();
         offset_ = checked_add(offset_, bytes.size());
     }

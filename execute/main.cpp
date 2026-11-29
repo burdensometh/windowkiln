@@ -19,6 +19,8 @@ constexpr std::string_view help = R"(WindowKiln v1
   wk inspect --job DIR --run FILE [--pages] [--memory-bytes N]
   wk export  --job DIR --output FILE [--require-complete] [--memory-bytes N]
 
+Plan options include --temp-bytes N, which caps logical bytes under the job directory.
+
 Events are initial-run, order-files, output, prefix, and manifest. N is the zero-based
 run or partition ordinal (the merge round for order-files). A stop exits 86.
 Inspect emits one JSON line per requested partition or page before its summary.
@@ -36,6 +38,9 @@ bool is_flag(std::string_view option) {
 bool allowed(std::string_view action, std::string_view option) {
     if (option == "--memory-bytes" || (option == "--job" && action != "bind")) {
         return true;
+    }
+    if (option == "--temp-bytes") {
+        return action == "run" || action == "resume";
     }
     if (action == "inspect") {
         return option == "--verify" || option == "--partitions" || option == "--pages" ||
@@ -99,6 +104,9 @@ RunOptions plan_options(const Options& options) {
         if (plan.fan_in == 0) {
             usage("fan-in must be 2..32");
         }
+    }
+    if (options.contains("--temp-bytes")) {
+        plan.temp_bytes = number<std::uint64_t>(required(options, "--temp-bytes"));
     }
     return plan;
 }
