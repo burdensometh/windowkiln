@@ -28,7 +28,8 @@ inline WindowSpec spec(Shape shape) {
         "partition=p\norder=k\ndirection=asc\nframe=range,preceding:2,following:3\n"
         "project=amount,weight\n"
         "functions=sum:amount:total,count:amount:present,count_all:physical,"
-        "row_number:rn,rank:rnk,dense_rank:dense,sum:weight:weight_total\n");
+        "row_number:rn,rank:rnk,dense_rank:dense,sum:weight:weight_total,"
+        "lag:amount:prev:1,lag:weight:prior:3:ignore\n");
     if (shape == Shape::wide) {
         result.frame = {FrameUnit::range, {BoundKind::preceding, 320}, {BoundKind::following, 320}};
     } else if (shape == Shape::peer) {

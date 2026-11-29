@@ -360,6 +360,292 @@ void all_frame_semantics() {
     }
 }
 
+// Documents the LAG semantics precisely: RESPECT counts physical rows, IGNORE counts
+// preceding non-NULL values, offsets stop at the partition start and yield NULL.
+struct LagProbe {
+    std::uint64_t offset;
+    bool ignore_nulls;
+};
+
+std::optional<Wide> lag_reference(std::span<const std::optional<Wide>> values,
+                                  std::size_t at, LagProbe probe) {
+    if (probe.offset == 0) {
+        return at < values.size() ? values[at] : std::nullopt;
+    }
+    if (!probe.ignore_nulls) {
+        return at < probe.offset ? std::nullopt : values[at - probe.offset];
+    }
+    // Walk backwards over preceding rows, counting only non-NULL values, and return
+    // the offset-th most recent one. NULLs are skipped without advancing the count.
+    auto remaining = probe.offset;
+    for (auto row = at; row-- > 0;) {
+        if (values[row] && --remaining == 0) {
+            return values[row];
+        }
+    }
+    return std::nullopt;
+}
+
+WindowSpec lag_window(std::span<const LagProbe> probes) {
+    std::string text = "partition=p\norder=k\nframe=rows,preceding:1,following:1\nproject=amount\n"
+                       "functions=";
+    bool first = true;
+    for (std::size_t index = 0; index < probes.size(); ++index) {
+        if (!first) {
+            text += ',';
+        }
+        first = false;
+        text += "lag:weight:l" + std::to_string(index) + ":" + std::to_string(probes[index].offset);
+        if (probes[index].ignore_nulls) {
+            text += ":ignore";
+        }
+    }
+    return parse_spec(text);
+}
+
+// Sorts the dataset the way the engine does and returns the per-partition ordered
+// weight columns.
+struct OrderedData {
+    std::vector<std::optional<Wide>> weights;
+};
+
+std::vector<OrderedData> ordered_partitions(const std::vector<InputRow>& data,
+                                            const WindowSpec& spec) {
+    std::vector<std::size_t> order(data.size());
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        order[index] = index;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return data[a].p == data[b].p
+                   ? key_cmp(data[a].k, data[b].k, spec) < 0
+                   : data[a].p < data[b].p;
+    });
+    std::vector<OrderedData> result;
+    for (std::size_t start = 0; start < order.size();) {
+        std::size_t end = start + 1;
+        while (end < order.size() && data[order[start]].p == data[order[end]].p) {
+            ++end;
+        }
+        result.emplace_back();
+        for (auto at = start; at < end; ++at) {
+            const auto& chosen = data[order[at]].b;
+            result.back().weights.push_back(chosen ? std::optional<Wide>(*chosen) : std::nullopt);
+        }
+        start = end;
+    }
+    return result;
+}
+
+// Gathers each LAG output column across the whole committed result.
+std::vector<std::vector<std::optional<Wide>>> gather_lag(const fs::path& job,
+                                                         const RunOptions& options,
+                                                         const BoundWindow& bound,
+                                                         std::size_t probes, std::size_t rows) {
+    std::vector<std::vector<std::optional<Wide>>> result(probes);
+    for (auto& column : result) {
+        column.reserve(rows);
+    }
+    const auto first_lag = bound.output_schema.size() - probes;
+    std::size_t total = 0;
+    visit_committed(job, options, [&](const ResultBatchView& batch) {
+        check(batch.columns() == bound.output_schema.size(), "LAG output width");
+        for (std::size_t probe = 0; probe < probes; ++probe) {
+            auto slice = batch.column<std::int64_t>(first_lag + probe);
+            for (std::size_t row = 0; row < batch.rows(); ++row) {
+                result[probe].push_back(slice.value(row));
+            }
+        }
+        total += batch.rows();
+    });
+    check(total == rows, "LAG committed row count");
+    return result;
+}
+
+// Runs a spec against two plans (resident and spilled), validates every probe against
+// the independent oracle, and checks both plans export identical CSV.
+void check_lag(const TestDirectory& temp, const std::vector<InputRow>& data, const WindowSpec& spec,
+               std::span<const LagProbe> probes, const std::string& label) {
+    const auto input = temp.path / (label + "-input");
+    const auto split = temp.path / (label + "-split");
+    constexpr std::size_t pieces[] = {37, 4, 149};
+    constexpr std::size_t split_pieces[] = {11, 3, 89};
+    write_input(input, data, pieces);
+    write_input(split, data, split_pieces);
+    const auto bound = bind_window(schema(), spec);
+
+    for (const auto direction : {Direction::ascending, Direction::descending}) {
+        auto probe_spec = spec;
+        probe_spec.direction = direction;
+        const auto partitions = ordered_partitions(data, probe_spec);
+        const auto big = plan(53, probe_spec, false);
+        const auto tight = plan(7, probe_spec, true);
+        const auto id = label + "-" + (direction == Direction::ascending ? "a" : "d");
+        const auto direct = temp.path / (id + "-direct");
+        const auto spill = temp.path / (id + "-spill");
+        run_or_resume(input, direct, probe_spec, big);
+        auto spilled = run_or_resume(split, spill, probe_spec, tight);
+        check(spilled.metrics.peak_memory_bytes <= tight.memory_bytes &&
+                  spilled.manifest.merge_rounds >= 2,
+              "LAG spill plan stayed within budget");
+
+        const auto direct_values = gather_lag(direct, big, bound, probes.size(), data.size());
+        const auto spill_values = gather_lag(spill, tight, bound, probes.size(), data.size());
+
+        const auto show = [](std::optional<Wide> v) {
+            return v ? decimal(*v) : std::string("NULL");
+        };
+        std::size_t global = 0;
+        for (const auto& part : partitions) {
+            for (std::size_t local = 0; local < part.weights.size(); ++local, ++global) {
+                for (std::size_t probe = 0; probe < probes.size(); ++probe) {
+                    const auto expected = lag_reference(part.weights, local, probes[probe]);
+                    check(direct_values[probe][global] == expected,
+                          "LAG oracle mismatch (resident) " + id + " probe " +
+                              std::to_string(probe) + " row " + std::to_string(global) +
+                              " expected " + show(expected) + " got " +
+                              show(direct_values[probe][global]));
+                    check(spill_values[probe][global] == expected,
+                          "LAG oracle mismatch (spilled) " + id + " probe " +
+                              std::to_string(probe) + " row " + std::to_string(global) +
+                              " expected " + show(expected) + " got " +
+                              show(spill_values[probe][global]));
+                }
+            }
+        }
+        const auto a = export_committed(direct, temp.path / (id + "-a.csv"), big, true);
+        const auto b = export_committed(spill, temp.path / (id + "-b.csv"), tight, true);
+        check(a.result_digest == b.result_digest, "LAG CSV changes with plan or batches");
+        check(a.rows == data.size(), "LAG row count");
+    }
+}
+
+void lag_navigation() {
+    TestDirectory temp;
+    const auto data = dataset(613);
+    const LagProbe probes[] = {{1, false}, {2, true}, {3, false}, {5, true}, {0, false},
+                               {1, true},  {7, false}, {40, true}};
+    check_lag(temp, data, lag_window(probes), probes, "lag");
+
+    // Binding rules: LAG requires an offset; the NULL policy may be explicit or omitted
+    // and may precede the offset. Unknown or duplicate tokens are rejected.
+    auto bound = bind_window(schema(), lag_window(probes));
+    check(bound.output_schema.back().type == ColumnType::int64 &&
+              bound.output_schema.back().nullable,
+          "LAG output is a nullable int64");
+    auto explicit_respect = parse_spec(
+        "partition=p\norder=k\nframe=rows,current,current\n"
+        "functions=lag:weight:x:3:respect\n");
+    check(explicit_respect.functions.front().lag_nulls == LagNulls::respect &&
+              explicit_respect.functions.front().offset == 3,
+          "explicit RESPECT parses");
+    auto ordered_tokens = parse_spec(
+        "partition=p\norder=k\nframe=rows,current,current\nfunctions=lag:weight:x:ignore:4\n");
+    check(ordered_tokens.functions.front().lag_nulls == LagNulls::ignore &&
+              ordered_tokens.functions.front().offset == 4,
+          "policy before offset parses");
+    auto serialized = encode_bound_spec(bind_window(schema(), ordered_tokens));
+    check(decode_bound_spec(serialized).digest == bind_window(schema(), ordered_tokens).digest,
+          "LAG canonical form round-trips");
+    auto extreme = parse_spec(
+        "partition=p\norder=k\nframe=rows,current,current\n"
+        "functions=lag:weight:x:18446744073709551615:ignore\n");
+    check(extreme.functions.front().offset == std::numeric_limits<std::uint64_t>::max(),
+          "maximum LAG offset parses");
+    rejects<std::invalid_argument>([] {
+        parse_spec("partition=p\norder=k\nframe=rows,current,current\nfunctions=lag:weight:x\n");
+    }, "offset");
+    rejects<std::invalid_argument>([] {
+        parse_spec("partition=p\norder=k\nframe=rows,current,current\n"
+                   "functions=lag:weight:x:1:1\n");
+    }, "duplicate offset");
+    rejects<std::invalid_argument>([] {
+        parse_spec("partition=p\norder=k\nframe=rows,current,current\n"
+                   "functions=lag:weight:x:1:ignore:respect\n");
+    }, "duplicate NULL");
+    rejects<std::invalid_argument>([] {
+        parse_spec("partition=p\norder=k\nframe=rows,current,current\n"
+                   "functions=lag:x:1:bogus\n");
+    }, "invalid arguments");
+}
+
+// A partition whose weight is entirely NULL can never satisfy IGNORE, and RESPECT
+// must still navigate across the NULLs. A long NULL run that spans several pages in a
+// hot partition exercises the same rules without keeping the partition resident.
+InputRow lag_row(std::int64_t p, std::int64_t k, Cell weight) {
+    return {p, k, std::nullopt, weight};
+}
+
+void lag_edge_partitions() {
+    TestDirectory temp;
+    std::vector<InputRow> data;
+    // Partition 1: entirely NULL weight, ordered by an explicit key.
+    for (std::int64_t i = 0; i < 40; ++i) {
+        data.push_back(lag_row(1, i, std::nullopt));
+    }
+    // Partition 2: a run of 300 NULL weights crossed by a few values so that IGNORE
+    // must skip full pages while RESPECT still counts physical rows.
+    for (std::int64_t i = 0; i < 300; ++i) {
+        Cell weight;
+        if (i == 0 || i == 150 || i == 299) {
+            weight = i;
+        }
+        data.push_back(lag_row(2, i, weight));
+    }
+    // Partition 3: alternating present/NULL so many small offsets are meaningful.
+    for (std::int64_t i = 0; i < 50; ++i) {
+        data.push_back(lag_row(3, i, i % 2 == 0 ? Cell(i) : Cell{}));
+    }
+    // Partition 4: a single row, only navigable to NULL.
+    data.push_back(lag_row(4, 0, 7));
+    const LagProbe probes[] = {{1, false}, {1, true}, {2, true}, {3, true}, {4, true}, {100, true}};
+    check_lag(temp, data, lag_window(probes), probes, "edge");
+}
+
+// A single hot partition far larger than the evaluation budget still runs LAG under
+// the page budget: navigation keeps only bounded per-call state, never the partition's
+// values. The exact output is checked against an oracle built from the same input.
+void lag_hot_partition() {
+    TestDirectory temp;
+    constexpr std::int64_t rows = 60000;
+    std::vector<InputRow> data;
+    data.reserve(rows);
+    for (std::int64_t i = 0; i < rows; ++i) {
+        Cell weight;
+        // Long interior NULL runs force IGNORE to cross whole pages.
+        if (i < 2000 || (i >= 30000 && i < 40000) || i % 3 == 0) {
+            weight = Cell{};
+        } else {
+            weight = i;
+        }
+        data.push_back(lag_row(0, i, weight));
+    }
+    const LagProbe probes[] = {{1, false}, {1, true}, {5, true}, {25000, true}};
+    auto spec = lag_window(probes);
+    const auto tight = plan(7, spec, true);
+    const auto input = temp.path / "hot-input";
+    constexpr std::size_t pieces[] = {4096};
+    write_input(input, data, pieces);
+
+    const auto job = temp.path / "hot";
+    auto report = run_or_resume(input, job, spec, tight);
+    check(report.metrics.peak_memory_bytes <= tight.memory_bytes,
+          "LAG hot partition exceeded the page budget");
+    const auto bound = bind_window(schema(), spec);
+    const auto values = gather_lag(job, tight, bound, std::size(probes), data.size());
+    // Evaluate the hot partition directly through a one-partition oracle.
+    const auto partitions = ordered_partitions(data, spec);
+    check(partitions.size() == 1, "hot partition oracle saw one partition");
+    std::size_t global = 0;
+    for (const auto& part : partitions) {
+        for (std::size_t local = 0; local < part.weights.size(); ++local, ++global) {
+            for (std::size_t probe = 0; probe < std::size(probes); ++probe) {
+                check(values[probe][global] == lag_reference(part.weights, local, probes[probe]),
+                      "LAG hot partition oracle mismatch at row " + std::to_string(global));
+            }
+        }
+    }
+}
+
 void strong_failure_before_job() {
     TestDirectory temp;
     const auto data = dataset(13);
@@ -542,6 +828,9 @@ int main() {
     const std::array tests{
         std::pair{"column_and_binding", &column_and_binding},
         std::pair{"all_frame_semantics", &all_frame_semantics},
+        std::pair{"lag_navigation", &lag_navigation},
+        std::pair{"lag_edge_partitions", &lag_edge_partitions},
+        std::pair{"lag_hot_partition", &lag_hot_partition},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
         std::pair{"checksum_and_empty", &checksum_and_empty}

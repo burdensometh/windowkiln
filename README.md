@@ -30,7 +30,7 @@ direction=desc
 nulls=last
 frame=range,preceding:2,following:3
 project=amount,weight
-functions=sum:amount:total,count:amount:present,count_all:physical,row_number:rn,rank:rnk,dense_rank:dense
+functions=sum:amount:total,count:amount:present,count_all:physical,row_number:rn,rank:rnk,dense_rank:dense,lag:amount:prev:1:ignore
 ```
 
 `partition`, `order`, `frame`, and `functions` are required. Direction defaults to `asc`, and NULL order defaults to `last`. Names are case-sensitive ASCII identifiers of up to 63 bytes. The input schema has 1–64 `int64` columns, each declared nullable or required. `project` selects up to 64 input columns for output. The specification supports at most 64 functions. Projection names, function aliases, and built-in receipt names must be distinct.
@@ -41,6 +41,7 @@ Partitions sort by key ascending, with a single NULL partition at the front. A p
 - `RANGE` uses the sort-direction-normalized signed 128-bit axis. Finite endpoints include matching threshold values and search the non-NULL run of keys. For a NULL anchor, finite endpoints select the corresponding edge of its NULL peer span. `current` selects the corresponding peer edge for all keys. Unbounded endpoints select the entire partition edge.
 - The start and end spellings are `unbounded_preceding`, `preceding:N`, `current`, `following:N`, and `unbounded_following`. `N` is an unsigned 64-bit integer. Zero offsets normalize to `current`. Reversed bounds and unbounded directions on the wrong side fail during binding.
 - `SUM` carries a signed 128-bit value and has NULL validity when its frame contains no valid inputs. `COUNT(value)` counts valid values. `COUNT(*)` counts physical members. Both return zero for an empty frame. `ROW_NUMBER`, `RANK`, and `DENSE_RANK` start at one and use the partition position or peer membership.
+- `LAG(source, offset)` returns an earlier value of `source` in the same partition and returns NULL when navigation falls off the partition start. Its spelling is `lag:source:alias:offset[:policy]`, where `offset` is a required unsigned 64-bit count and the optional `policy` is `respect` (default) or `ignore`. `RESPECT NULLS` counts physical preceding rows, so LAG(offset) is the row exactly `offset` positions earlier. `IGNORE NULLS` counts preceding non-NULL values, so it returns the `offset`-th most recent non-NULL value before the current row. An offset of zero returns the current value. Navigation is independent of the aggregate frame: it follows the partition order and may cross whole pages of NULLs, but always stops at the partition start rather than the frame edge. LAG uses constant per-call state, so a hot partition larger than memory can still be evaluated within the existing page budget without indexing its values.
 
 The receipt columns precede projections and functions. They are `partition_key`, `order_key`, `row_ordinal`, `partition_ordinal`, `frame_begin`, `frame_end`, `peer_begin`, and `peer_end`. Frame and peer receipts are partition-local half-open intervals. CSV writes NULL as an empty field and SUM in exact decimal. Its SHA-256 covers the header and all rows, so identical results have identical hashes across job plans and page sizes.
 

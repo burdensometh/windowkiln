@@ -101,7 +101,8 @@ FrameSpec parse_frame(std::string_view value) {
 
 Function parse_function(std::string_view name) {
     constexpr Function functions[]{Function::sum, Function::count, Function::count_all,
-                                    Function::row_number, Function::rank, Function::dense_rank};
+                                    Function::row_number, Function::rank, Function::dense_rank,
+                                    Function::lag};
     for (const auto function : functions) {
         if (name == function_name(function)) {
             return function;
@@ -111,20 +112,65 @@ Function parse_function(std::string_view name) {
 }
 
 bool takes_source(Function function) {
-    return function == Function::sum || function == Function::count;
+    return function == Function::sum || function == Function::count || function == Function::lag;
+}
+
+bool parse_lag_nulls(std::string_view text, LagNulls& policy) {
+    if (text == "ignore" || text == "ignore_nulls") {
+        policy = LagNulls::ignore;
+        return true;
+    }
+    if (text == "respect" || text == "respect_nulls") {
+        policy = LagNulls::respect;
+        return true;
+    }
+    return false;
 }
 
 FunctionSpec parse_call(std::string_view value) {
     Tokens tokens(value, ':');
-    auto name = tokens.next().value();
-    auto function = parse_function(name);
+    auto name = tokens.next();
+    if (!name) {
+        bad("empty window function");
+    }
+    auto function = parse_function(*name);
     auto source = takes_source(function) ? tokens.next() : std::optional<std::string_view>{""};
     auto alias = tokens.next();
-    if (!source || !alias || tokens.next() || !is_identifier(*alias) ||
+    if (!source || !alias || !is_identifier(*alias) ||
         (takes_source(function) && !is_identifier(*source))) {
-        bad("invalid arguments for " + std::string(name));
+        bad("invalid arguments for " + std::string(*name));
     }
-    return {function, std::string(*source), std::string(*alias)};
+    FunctionSpec call{function, std::string(*source), std::string(*alias)};
+    if (function != Function::lag) {
+        if (tokens.next()) {
+            bad("invalid arguments for " + std::string(*name));
+        }
+        return call;
+    }
+    // LAG takes the source and output name, then the required navigation offset and
+    // an optional NULL policy. The policy may appear before or after the offset.
+    bool have_offset = false;
+    bool have_nulls = false;
+    while (const auto token = tokens.next()) {
+        LagNulls policy{};
+        if (parse_lag_nulls(*token, policy)) {
+            if (have_nulls) {
+                bad("duplicate NULL policy for " + std::string(*alias));
+            }
+            call.lag_nulls = policy;
+            have_nulls = true;
+        } else {
+            if (have_offset) {
+                bad("duplicate offset for " + std::string(*alias));
+            }
+            call.offset = unsigned_number(*token);
+            have_offset = true;
+        }
+    }
+    if (!have_offset) {
+        bad("lag requires a navigation offset");
+    }
+    return call;
 }
 
 void normalize(FrameBound& bound) {
@@ -213,8 +259,17 @@ std::string_view function_name(Function function) {
     case Function::row_number: return "row_number";
     case Function::rank: return "rank";
     case Function::dense_rank: return "dense_rank";
+    case Function::lag: return "lag";
     }
     throw std::invalid_argument("unknown bound function");
+}
+
+std::string_view lag_nulls_name(LagNulls policy) {
+    switch (policy) {
+    case LagNulls::respect: return "respect";
+    case LagNulls::ignore: return "ignore";
+    }
+    throw std::invalid_argument("unknown LAG NULL policy");
 }
 
 Wide relative_offset(const FrameBound& bound) {
@@ -340,9 +395,16 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
             bad("unexpected source column for " + call.alias);
         }
         const bool sum = call.function == Function::sum;
-        bound.calls.push_back({call.function, slot, call.alias});
-        bound.output_schema.push_back({call.alias, sum ? ColumnType::int128 : ColumnType::uint64,
-                                       sum});
+        const bool lag = call.function == Function::lag;
+        bound.calls.push_back({call.function, slot, call.alias, call.offset, call.lag_nulls});
+        if (lag) {
+            // LAG returns the source value or NULL when navigation falls off the
+            // partition start, so the output is always nullable int64.
+            bound.output_schema.push_back({call.alias, ColumnType::int64, true});
+        } else {
+            bound.output_schema.push_back({call.alias, sum ? ColumnType::int128 : ColumnType::uint64,
+                                           sum});
+        }
     }
     bound.digest = sha256(encode_bound_spec(bound));
     std::ostringstream comparator;
@@ -382,6 +444,12 @@ std::string encode_bound_spec(const BoundWindow& bound) {
             out << call.source << ':';
         }
         out << call.alias;
+        if (call.function == Function::lag) {
+            out << ':' << call.offset;
+            if (call.lag_nulls == LagNulls::ignore) {
+                out << ':' << lag_nulls_name(call.lag_nulls);
+            }
+        }
         separator = ",";
     }
     out << '\n';

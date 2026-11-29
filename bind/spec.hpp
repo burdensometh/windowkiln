@@ -26,12 +26,15 @@ struct FrameSpec {
     bool operator==(const FrameSpec&) const = default;
 };
 
-enum class Function : std::uint8_t { sum, count, count_all, row_number, rank, dense_rank };
+enum class Function : std::uint8_t { sum, count, count_all, row_number, rank, dense_rank, lag };
+enum class LagNulls : std::uint8_t { respect, ignore };
 
 struct FunctionSpec {
     Function function;
     std::string source;
     std::string alias;
+    std::uint64_t offset = 0;
+    LagNulls lag_nulls = LagNulls::respect;
 };
 
 struct WindowSpec {
@@ -48,6 +51,8 @@ struct BoundCall {
     Function function;
     std::uint16_t slot;
     std::string alias;
+    std::uint64_t offset = 0;
+    LagNulls lag_nulls = LagNulls::respect;
 };
 
 struct BoundWindow {
@@ -76,6 +81,7 @@ std::string encode_bound_spec(const BoundWindow& bound);
 BoundWindow decode_bound_spec(std::string_view text);
 std::string_view type_name(ColumnType type);
 std::string_view function_name(Function function);
+std::string_view lag_nulls_name(LagNulls policy);
 Wide relative_offset(const FrameBound& bound);
 
 } // namespace wk
