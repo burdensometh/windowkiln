@@ -13,8 +13,8 @@ using Options = std::unordered_map<std::string_view, std::string_view>;
 constexpr std::string_view help = R"(WindowKiln v1
 
   wk bind    --input FILE --spec FILE [--memory-bytes N] [--page-rows N] [--fan-in N] [--batches]
-  wk run     --input FILE --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
-  wk resume  --input FILE --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
+  wk run     --input FILE --spec FILE --job DIR [plan options] [--workers N] [--stop-after EVENT[:N]]
+  wk resume  --input FILE --spec FILE --job DIR [plan options] [--workers N] [--stop-after EVENT[:N]]
   wk inspect --job DIR [--verify] [--partitions] [--pages] [--memory-bytes N]
   wk inspect --job DIR --run FILE [--pages] [--memory-bytes N]
   wk export  --job DIR --output FILE [--require-complete] [--memory-bytes N]
@@ -45,7 +45,8 @@ bool allowed(std::string_view action, std::string_view option) {
         return option == "--output" || option == "--require-complete";
     }
     return option == "--input" || option == "--spec" || option == "--page-rows" ||
-           option == "--fan-in" || (action != "bind" && option == "--stop-after") ||
+           option == "--fan-in" || option == "--workers" ||
+           (action != "bind" && option == "--stop-after") ||
            (action == "bind" && option == "--batches");
 }
 
@@ -98,6 +99,12 @@ RunOptions plan_options(const Options& options) {
         plan.fan_in = number<std::uint32_t>(required(options, "--fan-in"));
         if (plan.fan_in == 0) {
             usage("fan-in must be 2..32");
+        }
+    }
+    if (options.contains("--workers")) {
+        plan.workers = number<std::uint32_t>(required(options, "--workers"));
+        if (plan.workers == 0) {
+            usage("workers must be 1 or greater, or omitted for budget auto-sizing");
         }
     }
     return plan;
@@ -335,7 +342,9 @@ void execute(std::string_view action, const Options& options) {
                                 plan, action == "resume");
     std::cout << "{\"job\":";
     manifest_json(report.manifest);
-    std::cout << ",\"resume_partition\":" << report.resumed_at << ",\"plan\":";
+    std::cout << ",\"resume_partition\":" << report.resumed_at
+              << ",\"admitted_workers\":" << report.admitted_width
+              << ",\"plan\":";
     plan_json(report.plan);
     std::cout << ",\"metrics\":" << metrics_json(report.metrics) << "}\n";
 }

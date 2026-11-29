@@ -1,4 +1,5 @@
 #include "execute/engine.hpp"
+#include "execute/parallel.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -236,17 +237,10 @@ RunReport run_or_resume(const fs::path& input, const fs::path& job, WindowSpec s
     }
     if (manifest.phase == Phase::ordered) {
         const auto started = Clock::now();
-        OpenOrder order(job, manifest, bound, memory, metrics, options.hooks);
-        while (manifest.committed < manifest.partitions) {
-            const auto meta = order.catalog.at(manifest.committed);
-            PartitionReader partition(order.rows, meta);
-            const auto generation = checked_add(manifest.generation, 1);
-            evaluate_partition(partition, bound, manifest.identity,
-                               staged_result_path(job, meta.ordinal, generation),
-                               manifest.page_rows, generation, memory, metrics);
-            commit_partition(job, manifest, meta, static_cast<std::uint32_t>(bound.output_schema.size()),
-                             metrics, options.hooks);
-        }
+        const auto width = parallel_width(report.plan, options.memory_bytes, options.workers);
+        report.admitted_width = width;
+        evaluate_pending(job, manifest, bound, report.plan, width, memory, metrics,
+                         options.hooks);
         metrics.evaluate_ns = elapsed(started);
     }
     metrics.peak_memory_bytes = memory.peak();

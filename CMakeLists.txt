@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 project(WindowKiln VERSION 1.0.0 LANGUAGES CXX)
 
 find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+find_package(Threads REQUIRED)
 include(CTest)
 
 add_library(windowkiln
@@ -20,10 +21,11 @@ add_library(windowkiln
     spill/audit.cpp
     frame/cursor.cpp
     execute/result.cpp
+    execute/parallel.cpp
     execute/engine.cpp)
 target_compile_features(windowkiln PUBLIC cxx_std_20)
 target_include_directories(windowkiln PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(windowkiln PRIVATE OpenSSL::Crypto)
+target_link_libraries(windowkiln PRIVATE OpenSSL::Crypto Threads::Threads)
 target_compile_options(windowkiln PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 
 add_executable(wk execute/main.cpp)

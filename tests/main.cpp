@@ -2,10 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <random>
+#include <set>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -536,6 +542,251 @@ void checksum_and_empty() {
     verify_oracle(empty_job, options, {});
 }
 
+// Deterministic two-partition synchronizer. Partition 0 is admitted (its begin
+// event fires) but blocks in its gate until partition 1 has fully finalized,
+// so both partitions are active at once, partition 1 finishes first, and the
+// coordinator must still commit partition 0 ahead of it.
+class OverlapGate {
+public:
+    void operator()(std::uint64_t ordinal) {
+        std::unique_lock guard(lock_);
+        entered_.insert(ordinal);
+        cv_.notify_all();
+        if (ordinal == 0) {
+            cv_.wait(guard, [&] { return finalized_.count(1) != 0; });
+        }
+    }
+
+    void observe(const EvaluationInfo& info) {
+        if (info.stage == EvaluationStage::finalize) {
+            std::lock_guard guard(lock_);
+            finalized_.insert(info.ordinal);
+            cv_.notify_all();
+        }
+    }
+
+    bool overlap_observed() const {
+        std::lock_guard guard(lock_);
+        return entered_.count(0) != 0 && entered_.count(1) != 0;
+    }
+
+private:
+    mutable std::mutex lock_;
+    std::condition_variable cv_;
+    std::set<std::uint64_t> entered_;
+    std::set<std::uint64_t> finalized_;
+};
+
+struct TraceRow {
+    std::uint64_t ordinal;
+    EvaluationStage stage;
+    std::uint64_t steady_ns;
+    std::uint64_t thread_id;
+};
+
+// Collects the observable evaluation record in a thread-safe vector.
+class TraceLog {
+public:
+    void hook(const EvaluationInfo& info) {
+        std::lock_guard guard(lock_);
+        rows.push_back({info.ordinal, info.stage, info.steady_ns, info.thread_id});
+    }
+
+    std::vector<TraceRow> snapshot() const {
+        std::lock_guard guard(lock_);
+        return rows;
+    }
+
+private:
+    mutable std::mutex lock_;
+    std::vector<TraceRow> rows;
+};
+
+void parallel_overlap_and_order() {
+    TestDirectory temp;
+    const auto data = dataset(900);
+    constexpr std::size_t pieces[] = {17, 53, 129};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    auto spec = window();
+    auto options = plan(7, spec, false);
+    options.workers = 4;
+
+    OverlapGate gate;
+    TraceLog trace;
+    Hooks hooks;
+    hooks.partition_gate = std::ref(gate);
+    hooks.observe = [&](const EvaluationInfo& info) {
+        gate.observe(info);
+        trace.hook(info);
+    };
+    options.hooks = &hooks;
+
+    const auto job = temp.path / "job";
+    const auto report = run_or_resume(input, job, spec, options);
+    check(report.manifest.phase == Phase::complete, "parallel run completes");
+    check(gate.overlap_observed(), "two distinct partitions entered evaluation concurrently");
+
+    const auto rows = trace.snapshot();
+    std::map<std::uint64_t, std::map<EvaluationStage, TraceRow>> by_partition;
+    for (const auto& row : rows) {
+        by_partition[row.ordinal].emplace(row.stage, row);
+    }
+    check(by_partition.size() == report.manifest.partitions, "trace covers every partition");
+    for (const auto& [ordinal, stages] : by_partition) {
+        check(stages.count(EvaluationStage::begin) && stages.count(EvaluationStage::finalize) &&
+                  stages.count(EvaluationStage::commit),
+              "each partition records begin, finalize and commit");
+        const auto& begin = stages.at(EvaluationStage::begin);
+        const auto& finalize = stages.at(EvaluationStage::finalize);
+        const auto& commit = stages.at(EvaluationStage::commit);
+        check(begin.steady_ns <= finalize.steady_ns && finalize.steady_ns <= commit.steady_ns,
+              "lifecycle timestamps are ordered");
+    }
+
+    // Prove real simultaneity: the [begin, finalize] intervals of partitions 0
+    // and 1 overlap on the steady clock.
+    const auto& p0 = by_partition.at(0);
+    const auto& p1 = by_partition.at(1);
+    const auto overlap = p0.at(EvaluationStage::begin).steady_ns <
+                                 p1.at(EvaluationStage::finalize).steady_ns &&
+                         p1.at(EvaluationStage::begin).steady_ns <
+                                 p0.at(EvaluationStage::finalize).steady_ns;
+    check(overlap, "execution record shows overlapping evaluation intervals");
+    check(p0.at(EvaluationStage::begin).thread_id != p1.at(EvaluationStage::begin).thread_id,
+          "overlapping partitions ran on distinct worker threads");
+
+    // Commits must be strictly in ordinal order even though 1 finalizes first.
+    std::uint64_t previous_commit = 0;
+    bool first = true;
+    for (const auto& row : rows) {
+        if (row.stage != EvaluationStage::commit) {
+            continue;
+        }
+        if (!first) {
+            check(row.ordinal == previous_commit + 1, "commits follow partition order");
+        }
+        first = false;
+        previous_commit = row.ordinal;
+    }
+    // The gate makes partition 1 finalize before partition 0; commit order must
+    // still place 0 first, proving a later-finishing read cannot jump the prefix.
+    check(p1.at(EvaluationStage::finalize).steady_ns <
+                  p0.at(EvaluationStage::finalize).steady_ns &&
+              p0.at(EvaluationStage::commit).steady_ns <
+                  p1.at(EvaluationStage::commit).steady_ns,
+          "earlier partition is committed before a later one that finished first");
+
+    // Each partition appears in exactly one commit record.
+    std::map<std::uint64_t, unsigned> commits;
+    for (const auto& row : rows) {
+        if (row.stage == EvaluationStage::commit) {
+            ++commits[row.ordinal];
+        }
+    }
+    for (const auto& [ordinal, count] : commits) {
+        check(count == 1, "partition committed exactly once");
+    }
+    check(commits.size() == report.manifest.partitions, "every partition committed once");
+
+    // The committed output is row-for-row identical to the serial oracle.
+    verify_oracle(job, options, oracle(data, spec));
+}
+
+void parallel_budget_and_serial_identity() {
+    TestDirectory temp;
+    const auto data = dataset(900);
+    constexpr std::size_t pieces[] = {31, 97};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    auto spec = window();
+
+    // Tight budget admits only one evaluation: the engine falls back to serial.
+    auto tight = plan(7, spec, true);
+    const auto tight_job = temp.path / "tight";
+    const auto tight_report = run_or_resume(input, tight_job, spec, tight);
+    check(tight_report.admitted_width == 1 &&
+              tight_report.metrics.evaluation_parallelism == 1 &&
+              tight_report.metrics.peak_active_partitions <= 1,
+          "tight budget degrades to serial evaluation");
+    check(tight_report.metrics.peak_memory_bytes <= tight.memory_bytes,
+          "shared memory account stays within the tight limit");
+
+    // A generous plan admits several concurrent partitions.
+    auto wide = plan(7, spec, false);
+    wide.workers = 4;
+    const auto wide_job = temp.path / "wide";
+    const auto wide_report = run_or_resume(input, wide_job, spec, wide);
+    check(wide_report.admitted_width >= 2 &&
+              wide_report.metrics.peak_active_partitions >= 2,
+          "generous budget evaluates multiple partitions at once");
+    check(wide_report.metrics.peak_memory_bytes <= wide.memory_bytes,
+          "all concurrent partitions share the one memory ceiling");
+
+    // Explicit workers=1 forces serial semantics regardless of budget.
+    auto forced = plan(7, spec, false);
+    forced.workers = 1;
+    const auto forced_job = temp.path / "forced";
+    const auto forced_report = run_or_resume(input, forced_job, spec, forced);
+    check(forced_report.admitted_width == 1 &&
+              forced_report.metrics.peak_active_partitions == 1,
+          "workers=1 forces serial evaluation");
+
+    // Every plan produces byte-identical CSV to the serial reference.
+    const auto reference = export_committed(tight_job, temp.path / "tight.csv", tight, true);
+    const auto parallel_csv = export_committed(wide_job, temp.path / "wide.csv", wide, true);
+    const auto forced_csv = export_committed(forced_job, temp.path / "forced.csv", forced, true);
+    check(reference.result_digest == parallel_csv.result_digest &&
+              reference.result_digest == forced_csv.result_digest,
+          "parallel and serial results are byte-for-byte identical");
+}
+
+void parallel_interrupt_and_resume() {
+    TestDirectory temp;
+    const auto data = dataset(900);
+    constexpr std::size_t pieces[] = {17, 53, 129};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    auto spec = window();
+    auto options = plan(7, spec, false);
+    options.workers = 4;
+    const auto job = temp.path / "job";
+
+    // Stop the first run during parallel evaluation, at the moment partition 0
+    // reaches its commit. The durable prefix is at most one partition and the
+    // job remains in the ORDERED phase with a pending suffix.
+    fault_child(input, job, spec, options, Event::output_synced, 0);
+    const auto state = inspect_job(job, options, true).manifest;
+    check(state.phase == Phase::ordered && state.committed <= 1 &&
+              state.committed < state.partitions,
+          "interrupted parallel run leaves only a durable prefix");
+
+    // Resume on a copy with a serial width: the pending suffix is finished and
+    // no partition is committed a second time.
+    const auto resumed = run_or_resume(input, job, spec, options, true);
+    check(resumed.resumed_at == state.committed, "resume starts at the first missing partition");
+    check(resumed.manifest.phase == Phase::complete &&
+              resumed.manifest.generation == resumed.manifest.partitions + 1,
+          "resume completes with one generation per partition");
+    verify_oracle(job, options, oracle(data, spec));
+
+    // A second resume is a no-op and must not advance the prefix or generation.
+    const auto again = run_or_resume(input, job, spec, options, true);
+    check(again.manifest.generation == resumed.manifest.generation &&
+              again.manifest.prefix_digest == resumed.manifest.prefix_digest,
+          "retry never confirms the same partition twice");
+
+    // The durable journal holds exactly one record per partition, in order.
+    auto complete_manifest = again.manifest;
+    Metrics journal_metrics;
+    const auto reader = open_committed(job, complete_manifest, nullptr, journal_metrics);
+    for (std::uint64_t ordinal = 0; ordinal < again.manifest.partitions; ++ordinal) {
+        const auto entry = reader.at(ordinal);
+        check(entry.ordinal == ordinal && entry.generation == ordinal + 2,
+              "deterministic generation survives interruption and retry");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -544,7 +795,10 @@ int main() {
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
-        std::pair{"checksum_and_empty", &checksum_and_empty}
+        std::pair{"checksum_and_empty", &checksum_and_empty},
+        std::pair{"parallel_overlap_and_order", &parallel_overlap_and_order},
+        std::pair{"parallel_budget_and_serial_identity", &parallel_budget_and_serial_identity},
+        std::pair{"parallel_interrupt_and_resume", &parallel_interrupt_and_resume}
     };
     unsigned fail = 0;
     for (const auto& [name, test] : tests) {

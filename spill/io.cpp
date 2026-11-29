@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
 #include <sstream>
 #include <system_error>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -41,24 +43,40 @@ void sync_fd(int fd, const fs::path& path) {
 
 Budget::Budget(std::size_t limit) : limit_(limit) {}
 
+std::size_t Budget::available() const {
+    std::lock_guard guard(lock_);
+    return limit_ - used_;
+}
+
+std::size_t Budget::peak() const {
+    std::lock_guard guard(lock_);
+    return peak_;
+}
+
 void* Budget::do_allocate(std::size_t bytes, std::size_t alignment) {
-    if (bytes > available()) {
-        throw BudgetError("memory budget exhausted: requested " + std::to_string(bytes) +
-                          " bytes, available " + std::to_string(available()));
-    }
-    used_ += bytes;
-    try {
-        auto* pointer = std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    void* pointer = nullptr;
+    {
+        std::lock_guard guard(lock_);
+        if (bytes > limit_ - used_) {
+            throw BudgetError("memory budget exhausted: requested " + std::to_string(bytes) +
+                              " bytes, available " + std::to_string(limit_ - used_));
+        }
+        used_ += bytes;
         peak_ = std::max(peak_, used_);
-        return pointer;
+    }
+    try {
+        pointer = std::pmr::new_delete_resource()->allocate(bytes, alignment);
     } catch (...) {
+        std::lock_guard guard(lock_);
         used_ -= bytes;
         throw;
     }
+    return pointer;
 }
 
 void Budget::do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) {
     std::pmr::new_delete_resource()->deallocate(ptr, bytes, alignment);
+    std::lock_guard guard(lock_);
     used_ -= bytes;
 }
 
@@ -84,6 +102,9 @@ std::string metrics_json(const Metrics& m) {
         << ",\"order_ns\":" << m.order_ns
         << ",\"evaluate_ns\":" << m.evaluate_ns
         << ",\"verify_ns\":" << m.verify_ns
+        << ",\"peak_active_partitions\":" << m.peak_active_partitions
+        << ",\"evaluation_parallelism\":" << m.evaluation_parallelism
+        << ",\"evaluation_admissions\":" << m.evaluation_admissions
         << ",\"peak_memory_bytes\":" << m.peak_memory_bytes << '}';
     return out.str();
 }
@@ -267,6 +288,18 @@ void fire(const Hooks* hooks, Event event, const fs::path& path,
           std::uint64_t ordinal, std::uint64_t generation) {
     if (hooks && hooks->event) {
         hooks->event({event, path, ordinal, generation});
+    }
+}
+
+void observe(const Hooks* hooks, std::uint64_t ordinal, std::uint64_t generation,
+             EvaluationStage stage) {
+    if (hooks && hooks->observe) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        hooks->observe({ordinal, generation, stage,
+                        static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(now).count()),
+                        static_cast<std::uint64_t>(
+                            std::hash<std::thread::id>{}(std::this_thread::get_id()))});
     }
 }
 

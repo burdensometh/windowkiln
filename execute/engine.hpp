@@ -17,6 +17,10 @@ struct RunOptions {
     std::size_t memory_bytes = default_memory_bytes;
     std::optional<std::uint32_t> page_rows;
     std::uint32_t fan_in = 0;
+    // Upper bound on concurrently evaluated partitions. 0 selects the largest
+    // width the shared memory account can admit (at least one); 1 forces serial
+    // evaluation identical to the original engine.
+    std::uint32_t workers = 0;
     const Hooks* hooks = nullptr;
 };
 
@@ -25,6 +29,8 @@ struct RunReport {
     Metrics metrics;
     SortPlan plan;
     std::uint64_t resumed_at = 0;
+    // Largest number of partitions admitted concurrently under the budget.
+    std::uint32_t admitted_width = 0;
 };
 
 struct InspectReport {

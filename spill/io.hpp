@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory_resource>
+#include <mutex>
 
 namespace wk {
 
@@ -18,8 +19,10 @@ public:
 class Budget final : public std::pmr::memory_resource {
 public:
     explicit Budget(std::size_t limit);
-    std::size_t available() const noexcept { return limit_ - used_; }
-    std::size_t peak() const noexcept { return peak_; }
+    // The allocation account is shared by every partition evaluated concurrently,
+    // so all accounting is serialized and the reported peak never exceeds the limit.
+    std::size_t available() const;
+    std::size_t peak() const;
     std::size_t limit() const noexcept { return limit_; }
 
 private:
@@ -27,6 +30,7 @@ private:
     void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override;
     bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
 
+    mutable std::mutex lock_;
     std::size_t limit_;
     std::size_t used_ = 0;
     std::size_t peak_ = 0;
@@ -47,6 +51,19 @@ struct EventInfo {
     std::uint64_t generation;
 };
 
+// Lifecycle of one partition evaluation inside the parallel scheduler.
+// begin/finalize fire on a worker thread; commit fires on the coordinator thread,
+// strictly in partition ordinal order even when finalize arrives out of order.
+enum class EvaluationStage { begin, finalize, commit };
+
+struct EvaluationInfo {
+    std::uint64_t ordinal;
+    std::uint64_t generation;
+    EvaluationStage stage;
+    std::uint64_t steady_ns;
+    std::uint64_t thread_id;
+};
+
 struct ReadRequest {
     const fs::path& path;
     std::uint64_t offset;
@@ -61,6 +78,12 @@ struct ReadDirective {
 struct Hooks {
     std::function<void(const EventInfo&)> event;
     std::function<ReadDirective(const ReadRequest&)> read;
+    // Fired for every partition evaluation transition. The callback may run on
+    // several threads concurrently, so its implementation must be thread-safe.
+    std::function<void(const EvaluationInfo&)> observe;
+    // Invoked on the worker thread before a partition evaluation starts. Tests
+    // block here to force two partitions to be active at the same time.
+    std::function<void(std::uint64_t ordinal)> partition_gate;
 };
 
 struct Metrics {
@@ -80,6 +103,9 @@ struct Metrics {
     std::uint64_t order_ns = 0;
     std::uint64_t evaluate_ns = 0;
     std::uint64_t verify_ns = 0;
+    std::uint64_t peak_active_partitions = 0;
+    std::uint64_t evaluation_parallelism = 0;
+    std::uint64_t evaluation_admissions = 0;
     std::size_t peak_memory_bytes = 0;
 };
 
@@ -116,6 +142,8 @@ Digest hash_file(const File& file);
 void write_durable(const fs::path& path, std::span<const Byte> bytes, Metrics* metrics = nullptr);
 void fire(const Hooks* hooks, Event event, const fs::path& path,
           std::uint64_t ordinal, std::uint64_t generation);
+void observe(const Hooks* hooks, std::uint64_t ordinal, std::uint64_t generation,
+             EvaluationStage stage);
 void record_space(const fs::path& root, Metrics& metrics);
 void add_temporary(Metrics* metrics, std::uint64_t bytes);
 void remove_temporary(Metrics* metrics, std::uint64_t bytes);

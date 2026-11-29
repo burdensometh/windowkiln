@@ -3,6 +3,8 @@
 #include "bind/spec.hpp"
 #include "sort/order.hpp"
 
+#include <charconv>
+
 namespace wk {
 namespace {
 
@@ -256,18 +258,66 @@ BoundWindow read_job_spec(const fs::path& root, const Manifest& manifest,
     return bound;
 }
 
+namespace {
+
+// Parses the ordinal from a result-segment file name of the form
+// part-<ordinal>-g<generation>.wkout with an optional .stage/.index-stage tail.
+// Returns nullopt for anything that is not a result segment of this job.
+std::optional<std::uint64_t> segment_ordinal(const fs::path& path) {
+    const auto name = path.filename().string();
+    constexpr std::string_view prefix = "part-";
+    constexpr std::string_view marker = "-g";
+    constexpr std::string_view suffix = ".wkout";
+    if (!name.starts_with(prefix)) {
+        return std::nullopt;
+    }
+    const auto first = prefix.size();
+    const auto dash = name.find(marker, first);
+    if (dash == std::string::npos) {
+        return std::nullopt;
+    }
+    const auto tail = name.find(suffix, dash + marker.size());
+    if (tail == std::string::npos) {
+        return std::nullopt;
+    }
+    std::uint64_t ordinal = 0;
+    const auto ordinal_text = name.data() + first;
+    const auto parsed = std::from_chars(ordinal_text, ordinal_text + (dash - first), ordinal);
+    if (parsed.ec != std::errc{} || parsed.ptr != ordinal_text + (dash - first)) {
+        return std::nullopt;
+    }
+    return ordinal;
+}
+
+// Removes every staged, indexing or published segment whose partition is not
+// part of the durable prefix. Parallel evaluation may leave several such files
+// when the process stops before the coordinator reaches their commit.
+void discard_pending_segments(const fs::path& root, const Manifest& manifest, Metrics& metrics) {
+    const auto directory = segment_directory(root);
+    if (!fs::is_directory(directory)) {
+        return;
+    }
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        if (!entry.is_regular_file()) {
+            throw FormatError("unexpected nested entry in segment workspace");
+        }
+        const auto ordinal = segment_ordinal(entry.path());
+        if (ordinal && *ordinal >= manifest.committed) {
+            erase_file(entry.path(), &metrics);
+        }
+    }
+    sync_directory(directory);
+}
+
+} // namespace
+
 void discard_unpublished(const fs::path& root, const Manifest& manifest, Metrics& metrics) {
     erase_file(staged_manifest_path(root), &metrics);
     if (manifest.phase == Phase::preparing) {
         erase_sort_workspace(root, metrics);
     }
     if (manifest.phase == Phase::ordered) {
-        const auto generation = checked_add(manifest.generation, 1);
-        const auto stage = staged_result_path(root, manifest.committed, generation);
-        erase_file(stage, &metrics);
-        erase_file(stage.string() + ".index-stage", &metrics);
-        erase_file(result_path(root, manifest.committed, generation), &metrics);
-        sync_directory(segment_directory(root));
+        discard_pending_segments(root, manifest, metrics);
     }
     File journal(journal_path(root), File::Mode::update, nullptr, &metrics);
     const auto bytes = checked_mul(manifest.committed, record_bytes);
