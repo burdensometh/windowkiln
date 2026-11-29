@@ -61,10 +61,12 @@ void walk_vectors(VectorPageReader& reader, PageAudit& summary, const PageVisito
 }
 
 void audit_order(const fs::path& root, const Manifest& manifest, const BoundWindow& bound,
+                 const JobIdentity* order_identity, std::uint32_t order_page_rows,
                  Budget& memory, Metrics& metrics, const Hooks* hooks, PageAudit& summary,
                  const PageVisitor& visitor) {
-    VectorPageReader reader(ordered_path(root), PageRole::ordered, manifest.identity,
-                            order_fields(bound), memory, hooks, &metrics, manifest.page_rows);
+    const JobIdentity& identity = order_identity ? *order_identity : manifest.identity;
+    VectorPageReader reader(ordered_path(root), PageRole::ordered, identity,
+                            order_fields(bound), memory, hooks, &metrics, order_page_rows);
     require_descriptor(reader.descriptor(), 0, 1, static_cast<std::uint32_t>(bound.scan_slots.size() + 1));
     if (reader.descriptor().rows != manifest.input_rows) {
         throw FormatError("WKO1 rows differ from manifest during page audit");
@@ -73,7 +75,7 @@ void audit_order(const fs::path& root, const Manifest& manifest, const BoundWind
     verify_digest(reader.reader(), manifest.order_digest);
 }
 
-void audit_catalog(const CatalogReader& catalog, Budget& memory, PageAudit& summary,
+void audit_catalog(CatalogReader& catalog, Budget& memory, PageAudit& summary,
                    const PageVisitor& visitor, const Digest& digest) {
     const auto& reader = catalog.reader();
     PageWalk walk(reader, summary, visitor);
@@ -122,14 +124,17 @@ std::string_view page_role_name(PageRole role) {
 }
 
 PageAudit audit_published_pages(const fs::path& root, const Manifest& manifest,
-                                const BoundWindow& bound, Budget& memory, Metrics& metrics,
+                                const BoundWindow& bound, const JobIdentity* order_identity,
+                                std::uint32_t order_page_rows, Budget& memory, Metrics& metrics,
                                 const Hooks* hooks, const PageVisitor& visitor) {
     PageAudit summary;
     if (manifest.phase == Phase::preparing) {
         return summary;
     }
-    audit_order(root, manifest, bound, memory, metrics, hooks, summary, visitor);
-    CatalogReader catalog(catalog_path(root), manifest.identity, memory, hooks, metrics);
+    const JobIdentity& identity = order_identity ? *order_identity : manifest.identity;
+    audit_order(root, manifest, bound, order_identity, order_page_rows, memory, metrics, hooks,
+                summary, visitor);
+    CatalogReader catalog(catalog_path(root), identity, memory, hooks, metrics);
     catalog.verify(manifest.partitions, manifest.input_rows);
     audit_catalog(catalog, memory, summary, visitor, manifest.catalog_digest);
     audit_results(root, manifest, bound, catalog, memory, metrics, hooks, summary, visitor);
@@ -137,11 +142,13 @@ PageAudit audit_published_pages(const fs::path& root, const Manifest& manifest,
 }
 
 RunAudit audit_run(const fs::path& path, const Manifest& manifest, const BoundWindow& bound,
+                   const JobIdentity* order_identity, std::uint32_t order_page_rows,
                    Budget& memory, const Hooks* hooks, const PageVisitor& visitor) {
     RunAudit report{};
+    const JobIdentity& identity = order_identity ? *order_identity : manifest.identity;
     auto fields = order_fields(bound);
-    VectorPageReader reader(path, PageRole::run, manifest.identity, fields, memory, hooks,
-                            &report.metrics, manifest.page_rows);
+    VectorPageReader reader(path, PageRole::run, identity, fields, memory, hooks,
+                            &report.metrics, order_page_rows);
     const auto& header = reader.descriptor();
     report.run = {header.generation, header.ordinal, header.rows};
     if (header.rows == 0 || header.rows > manifest.input_rows) {

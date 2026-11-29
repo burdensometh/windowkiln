@@ -1,4 +1,5 @@
 #include "execute/engine.hpp"
+#include "execute/derive.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -39,9 +40,13 @@ struct OpenOrder {
     OrderedReader rows;
 
     OpenOrder(const fs::path& job, const Manifest& manifest, const BoundWindow& bound,
-              Budget& memory, Metrics& metrics, const Hooks* hooks)
-        : catalog(catalog_path(job), manifest.identity, memory, hooks, metrics),
-          rows(ordered_path(job), bound, manifest.identity, manifest.page_rows, memory, metrics, hooks) {}
+              Budget& memory, Metrics& metrics, const Hooks* hooks,
+              const OrderSource* source = nullptr)
+        : catalog(catalog_path(job),
+                  source ? source->identity : manifest.identity, memory, hooks, metrics),
+          rows(ordered_path(job), bound,
+               source ? source->identity : manifest.identity,
+               source ? source->page_rows : manifest.page_rows, memory, metrics, hooks) {}
 
     void verify(const Manifest& manifest) {
         catalog.verify(manifest.partitions, manifest.input_rows);
@@ -57,14 +62,15 @@ struct OpenOrder {
 
 void read_prefix(const fs::path& job, const Manifest& manifest, const BoundWindow& bound,
                  OpenOrder& order, Budget& memory, Metrics& metrics, const Hooks* hooks,
-                 const ResultVisitor& visitor = {}) {
+                 const ResultVisitor& visitor = {}, const BoundWindow* order_bound = nullptr) {
     auto committed = open_committed(job, manifest, hooks, metrics);
     committed.verify(order.catalog);
     for (std::uint64_t ordinal = 0; ordinal < manifest.committed; ++ordinal) {
         const auto entry = committed.at(ordinal);
         PartitionReader partition(order.rows, order.catalog.at(ordinal));
         read_result_segment(result_path(job, ordinal, entry.generation), manifest.identity, bound,
-                            entry, partition, manifest.page_rows, memory, metrics, hooks, visitor);
+                            entry, partition, manifest.page_rows, memory, metrics, hooks, visitor,
+                            order_bound);
     }
 }
 
@@ -260,16 +266,20 @@ InspectReport inspect_job(const fs::path& job, const RunOptions& options, bool v
     report.manifest = open_manifest(job, options.hooks, metrics);
     const auto& manifest = report.manifest;
     report.window = read_job_spec(job, manifest, options.hooks, metrics);
+    auto order_source = open_order_source(job, report.window, manifest, options.hooks, metrics);
+    const BoundWindow* order_bound = order_source ? &order_source->bound : &report.window;
     if (verify || visitor || pages) {
         (void)stored_plan(report.window, manifest, options);
         Workspace workspace(options.memory_bytes);
         auto& memory = workspace.budget;
         const auto started = Clock::now();
         if (manifest.phase != Phase::preparing && (verify || visitor)) {
-            OpenOrder order(job, manifest, report.window, memory, metrics, options.hooks);
+            OpenOrder order(job, manifest, *order_bound, memory, metrics, options.hooks,
+                            order_source ? &*order_source : nullptr);
             if (verify) {
                 order.verify(manifest);
-                read_prefix(job, manifest, report.window, order, memory, metrics, options.hooks);
+                read_prefix(job, manifest, report.window, order, memory, metrics, options.hooks,
+                            {}, order_source ? &order_source->bound : nullptr);
             }
             if (visitor) {
                 auto reader = open_committed(job, manifest, options.hooks, metrics);
@@ -283,8 +293,10 @@ InspectReport inspect_job(const fs::path& job, const RunOptions& options, bool v
             (void)open_committed(job, manifest, options.hooks, metrics);
         }
         if (pages) {
-            report.pages = audit_published_pages(job, manifest, report.window, memory, metrics,
-                                                 options.hooks, pages);
+            report.pages = audit_published_pages(
+                job, manifest, *order_bound, order_source ? &order_source->identity : nullptr,
+                order_source ? order_source->page_rows : manifest.page_rows, memory, metrics,
+                options.hooks, pages);
         }
         report.verified = verify;
         metrics.peak_memory_bytes = memory.peak();
@@ -300,8 +312,12 @@ RunAudit inspect_run(const fs::path& job, const fs::path& run, const RunOptions&
     const auto manifest = open_manifest(job, options.hooks, metrics);
     const auto bound = read_job_spec(job, manifest, options.hooks, metrics);
     (void)stored_plan(bound, manifest, options);
+    auto order_source = open_order_source(job, bound, manifest, options.hooks, metrics);
     Workspace workspace(options.memory_bytes);
-    return audit_run(run, manifest, bound, workspace.budget, options.hooks, visitor);
+    return audit_run(run, manifest, order_source ? order_source->bound : bound,
+                     order_source ? &order_source->identity : nullptr,
+                     order_source ? order_source->page_rows : manifest.page_rows,
+                     workspace.budget, options.hooks, visitor);
 }
 
 Manifest visit_committed(const fs::path& job, const RunOptions& options,
@@ -310,11 +326,15 @@ Manifest visit_committed(const fs::path& job, const RunOptions& options,
     auto manifest = open_manifest(job, options.hooks, metrics);
     const auto bound = read_job_spec(job, manifest, options.hooks, metrics);
     (void)stored_plan(bound, manifest, options);
+    auto order_source = open_order_source(job, bound, manifest, options.hooks, metrics);
     Workspace workspace(options.memory_bytes);
     if (manifest.phase != Phase::preparing) {
-        OpenOrder order(job, manifest, bound, workspace.budget, metrics, options.hooks);
+        OpenOrder order(job, manifest, order_source ? order_source->bound : bound,
+                        workspace.budget, metrics, options.hooks,
+                        order_source ? &*order_source : nullptr);
         order.verify(manifest);
-        read_prefix(job, manifest, bound, order, workspace.budget, metrics, options.hooks, visitor);
+        read_prefix(job, manifest, bound, order, workspace.budget, metrics, options.hooks, visitor,
+                    order_source ? &order_source->bound : nullptr);
     }
     return manifest;
 }
@@ -331,16 +351,19 @@ ExportReport export_committed(const fs::path& job, const fs::path& csv,
     protect_job_path(job, csv);
     const auto bound = read_job_spec(job, manifest, options.hooks, metrics);
     (void)stored_plan(bound, manifest, options);
+    auto order_source = open_order_source(job, bound, manifest, options.hooks, metrics);
     Workspace workspace(options.memory_bytes);
     auto& memory = workspace.budget;
     CsvWriter writer(csv_stage(csv), bound.output_schema, memory);
     writer.header(bound.output_schema);
     if (manifest.phase != Phase::preparing) {
         const auto started = Clock::now();
-        OpenOrder order(job, manifest, bound, memory, metrics, options.hooks);
+        OpenOrder order(job, manifest, order_source ? order_source->bound : bound, memory,
+                        metrics, options.hooks, order_source ? &*order_source : nullptr);
         order.verify(manifest);
         read_prefix(job, manifest, bound, order, memory, metrics, options.hooks,
-                    [&](const ResultBatchView& view) { writer.append(view); });
+                    [&](const ResultBatchView& view) { writer.append(view); },
+                    order_source ? &order_source->bound : nullptr);
         metrics.verify_ns = elapsed(started);
     }
     if (writer.rows() != manifest.committed_rows) {

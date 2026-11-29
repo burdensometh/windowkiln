@@ -73,8 +73,10 @@ private:
 
 class ResultVerifier {
 public:
-    ResultVerifier(PartitionReader& partition, const BoundWindow& bound)
-        : partition_(partition), bound_(bound), frames_(partition, bound) {}
+    ResultVerifier(PartitionReader& partition, const BoundWindow& bound,
+                   const BoundWindow& order_bound)
+        : partition_(partition), bound_(bound), order_bound_(order_bound),
+          frames_(partition, bound) {}
 
     void row(const ResultBatchView& batch, std::size_t slot) {
         const auto local = batch.first() + slot;
@@ -96,7 +98,7 @@ public:
         }
 
         std::size_t index = output_receipt_columns;
-        for (const auto projected : bound_.project_slots) {
+        for (const auto projected : order_bound_.project_slots) {
             if (value(index++) != partition_.cell(local, projected)) {
                 throw FormatError("WKOUT1 projected value or validity disagrees with ordered row");
             }
@@ -141,6 +143,7 @@ private:
 
     PartitionReader& partition_;
     const BoundWindow& bound_;
+    const BoundWindow& order_bound_;
     FrameCursor frames_;
 };
 
@@ -198,7 +201,9 @@ void evaluate_partition(PartitionReader& partition, const BoundWindow& bound,
 void read_result_segment(const fs::path& path, const JobIdentity& identity,
                          const BoundWindow& bound, const CommittedPartition& commit,
                          PartitionReader& partition, std::uint32_t page_rows, Budget& memory,
-                         Metrics& metrics, const Hooks* hooks, const ResultVisitor& visitor) {
+                         Metrics& metrics, const Hooks* hooks, const ResultVisitor& visitor,
+                         const BoundWindow* order_bound) {
+    const BoundWindow& read_bound = order_bound ? *order_bound : bound;
     const auto fields = result_fields(bound);
     VectorPageReader reader(path, PageRole::result, identity, fields, memory, hooks, &metrics,
                             page_rows);
@@ -210,7 +215,7 @@ void read_result_segment(const fs::path& path, const JobIdentity& identity,
         throw FormatError("WKOUT1 segment extent differs from the published partition");
     }
 
-    ResultVerifier verifier(partition, bound);
+    ResultVerifier verifier(partition, bound, read_bound);
     std::uint64_t end = paged_header_bytes;
     for (std::uint64_t number = 0; number < descriptor.pages; ++number) {
         reader.load(number);

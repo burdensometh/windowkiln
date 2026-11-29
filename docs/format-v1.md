@@ -71,3 +71,20 @@ The 320-byte `manifest.wkm` records the following fields.
 `prefix.wkj` holds fixed 80-byte commit records. Each has four u64 values at offsets 0–24 for partition ordinal, global first row, row count and commit generation. A segment SHA-256 follows at 32. Bytes 64–75 are reserved and the CRC is at 76. The corresponding file is `segments/part-<ordinal>-g<generation>.wkout`. For record `i`, generation is `i + 2`. The prefix digest starts at 32 zero bytes and extends with `SHA256(previous_digest || encoded_record)`. The reader uses only the record count published in the manifest.
 
 Order files are synced and verified before atomic publication of the ORDERED manifest. A partition commit syncs the complete result file, renames it to the segment name, syncs that directory, syncs its journal record, then atomically replaces and syncs the manifest in its own directory. Writer recovery removes the first unreferenced segment or staging file and truncates the journal to the published count. The published prefix remains intact. The format assumes a single host and Linux filesystems with working local `flock`, `fsync` and same-directory atomic rename.
+
+## WKL1 derived order linkage
+
+A derived window job applies a new frame, projection and function set to another job's published ordered rows. It never rescans the original input and never creates a sort run. Its `rows.wko` and `partitions.wko` are hard links to the source order (a byte-identical verified copy across devices), so those pages carry the source job identity while the derived manifest, `bound.wkb`, prefix journal and WKOUT1 segments carry the derived specification identity. The 320-byte `link.wkl` bridges the two identities and field layouts.
+
+| Offset | Width | Content |
+| ---: | ---: | --- |
+| 16, 48, 80 | 32 each | Source input, specification and comparator SHA-256 |
+| 112, 144 | 32 each | Linked ordered-file and catalog SHA-256 |
+| 176 | 4 | Linked ordered-file page row capacity |
+| 180 | 4 | Scan projection field count `n` (1–64) |
+| 184 | `2n` | Source scan projection as u16 physical input slots, in ordered-file field order |
+| `184+2n`..311 | rest | Zero-padded unused slot records |
+| 312–315 | 4 | Reserved zero |
+| 316 | 4 | Record CRC |
+
+The linked comparator digest must equal the derived job's comparator, which guarantees the same partition column, order column, direction and NULL placement and therefore the same stable total order. Every physical input slot the derived specification scans must appear in the linkage projection; an order or column incompatibility is rejected before the target job directory is created. A derived job's manifest starts at `ORDERED` generation 1 (or `COMPLETE` generation 1 for a zero-row source) and owns its own prefix digest, segment names and resume identity. Stop, resume and export of a derived job open the linked ordered files with the linkage identity and never open the source job for writing.

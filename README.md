@@ -52,6 +52,19 @@ The operator's shared allocation account covers projected scan buffers, sort ref
 
 A job initially publishes `PREPARING`. Once both ordered files are durable and verified, it publishes `ORDERED` at generation 1. Each completed partition adds exactly one generation and advances the visible prefix by one partition ordinal. The final partition switches the phase to `COMPLETE`. A zero-row job goes directly to `COMPLETE` at generation 1. An exclusive Linux advisory lock serializes writers. Readers pin one manifest generation and look up immutable files referenced by its prefix. Restarting before order publication rebuilds from the same input. Restarting after publication verifies the published order and result prefix and resumes at its first missing partition.
 
+## Derived windows
+
+A job whose ordered data is published can spawn an independent derived window that applies a new frame, projection and function set to the same sorted rows. A derivation accepts only the original input identity, the same total order and columns the source ordered data can supply. The partition column, order column, direction and NULL placement must match, so the comparator SHA-256 is identical; a different order, direction or an unprojected source column fails during binding before the target job directory exists.
+
+```sh
+build/wk derive --source var/job --spec config/other.wks --job var/derived
+build/wk derive --resume --source var/job --spec config/other.wks --job var/derived
+```
+
+The derived job hard-links the source `rows.wko` and `partitions.wko` (copying byte-for-byte across devices) and records the source identity, digests, page capacity and physical scan-slot mapping in `link.wkl`. It never rescans the original input and creates no sort runs: its run, merge and comparison metrics stay at zero and its order phase time is zero. The derived manifest, normalized specification, prefix journal and result segments use the derived specification identity, so a derived result is byte-for-byte identical to an independent fresh `run` of the same specification, regardless of page size. Derivations can be chained; each link resolves back to the original ordered pages.
+
+A derived job has its own commit prefixes, segment names and resume identity. Stopping, resuming, inspecting and exporting it only reads the source ordered files through the linkage identity and never takes the source job's writer lock or advances its generation. The source job remains independently inspectable and resumable.
+
 `inspect --verify` validates the referenced pages, checksums, ordering and result receipts. `--partitions` lists the catalog, visible generations and segment hashes. `--pages` walks the published page indexes and emits page locations and CRCs. To verify an archived or unpublished WKR1 with the associated job's comparator and slot mapping, use `wk inspect --job DIR --run FILE [--pages]`. These extended forms emit newline-delimited JSON with a final summary. A prefix export includes precisely the committed rows. Use `--require-complete` to require the suffix, and write CSV outside the job directory.
 
 The metrics include resident rows, run and merge counts, comparator calls, page and index reads, frame members visited, retries, I/O bytes, phase times, and memory and temporary-disk watermarks. Current and peak temporary bytes measure logical file lengths under the job directory. A live read-side disk count is an observation during the directory walk.
@@ -91,6 +104,15 @@ wk::visit_committed("var/job", plan, [](const wk::ResultBatchView& batch) {
         (void)input_row;
     }
 });
+```
+
+`derive_or_resume` creates an independent derived window from a job with published ordered data and then resumes it with the same call. It reuses the ordered pages without rescanning the input or creating sort runs, and its result is identical to `run_or_resume` over the same derived specification.
+
+```cpp
+wk::RunOptions derived_plan;
+derived_plan.page_rows = 11;
+auto derived = wk::derive_or_resume("var/job", "var/derived", other_spec, derived_plan, false);
+auto resumed = wk::derive_or_resume("var/job", "var/derived", other_spec, derived_plan, true);
 ```
 
 `Hooks` supplies deterministic I/O directives and durable-event callbacks for integration tests. See the format reference for the files that carry each part of a job's identity. [V1 format](docs/format-v1.md)

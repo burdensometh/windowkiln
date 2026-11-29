@@ -1,4 +1,5 @@
 #include "execute/engine.hpp"
+#include "execute/derive.hpp"
 
 #include <algorithm>
 #include <array>
@@ -408,6 +409,28 @@ void fault_child(const fs::path& input, const fs::path& job, const WindowSpec& s
     wait_child(child);
 }
 
+void fault_child_derive(const fs::path& source, const fs::path& job, const WindowSpec& spec,
+                        RunOptions options, Event cut, std::uint64_t ordinal,
+                        bool resume = false) {
+    const auto child = ::fork();
+    if (child == 0) {
+        Hooks hooks;
+        hooks.event = [&](const EventInfo& info) {
+            if (info.event == cut && info.ordinal == ordinal) {
+                ::_exit(86);
+            }
+        };
+        options.hooks = &hooks;
+        try {
+            derive_or_resume(source, job, spec, options, resume);
+        } catch (...) {
+            ::_exit(91);
+        }
+        ::_exit(92);
+    }
+    wait_child(child);
+}
+
 void recovery_cuts() {
     TestDirectory temp;
     constexpr std::size_t pieces[] = {13, 23, 151};
@@ -536,6 +559,191 @@ void checksum_and_empty() {
     verify_oracle(empty_job, options, {});
 }
 
+void check_committed_shape(const fs::path& job, const RunOptions& options,
+                           std::uint64_t expected_rows, std::size_t expected_columns) {
+    std::uint64_t rows = 0;
+    const auto manifest = visit_committed(job, options, [&](const ResultBatchView& batch) {
+        check(batch.columns() == expected_columns, "derived output vector width");
+        rows += batch.rows();
+    });
+    check(rows == expected_rows && manifest.committed_rows == expected_rows,
+          "derived committed row count");
+}
+
+void derived_window() {
+    TestDirectory temp;
+    const auto data = dataset(401);
+    constexpr std::size_t pieces[] = {17, 53, 9};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+
+    auto source_spec = window();
+    source_spec.direction = Direction::ascending;
+    source_spec.nulls = NullOrder::last;
+    const auto source_job = temp.path / "source";
+    const auto source_plan = plan(7, source_spec, true);
+    run_or_resume(input, source_job, source_spec, source_plan);
+    const auto source_manifest = inspect_job(source_job, source_plan, false).manifest;
+    check(source_manifest.phase == Phase::complete, "source reaches a complete order");
+
+    // A new frame and function set over a subset of the ordered columns.
+    auto derived_spec = parse_spec(
+        "partition=p\norder=k\nframe=rows,preceding:1,following:2\nproject=amount\n"
+        "functions=row_number:rn,rank:r,count:weight:cw,sum:weight:sw,count_all:n\n");
+    constexpr std::size_t derived_columns = output_receipt_columns + 1 + 5;
+    const auto derived_job = temp.path / "derived";
+    auto derived_plan = plan(11, derived_spec, false);
+    derived_plan.fan_in = 2;
+    auto report = derive_or_resume(source_job, derived_job, derived_spec, derived_plan, false);
+
+    // No original-row scan and no sort run are ever created.
+    check(report.manifest.initial_runs == 0 && report.manifest.merge_rounds == 0 &&
+              report.manifest.merged_runs == 0 && report.manifest.comparisons == 0 &&
+              report.metrics.order_ns == 0 && report.metrics.in_memory_rows == 0,
+          "derivation reuses the order without rescanning or sorting");
+    check(has_linkage(derived_job), "derived job records its order linkage");
+    {
+        File source_order(ordered_path(source_job), File::Mode::read);
+        File derived_order(ordered_path(derived_job), File::Mode::read);
+        check(hash_file(source_order) == hash_file(derived_order),
+              "derived ordered rows are byte-identical to the source order");
+    }
+
+    // An independent fresh run with the same derived specification must match
+    // row for row even with a different page size and fan-in.
+    const auto independent = temp.path / "independent";
+    auto independent_plan = plan(5, derived_spec, false);
+    independent_plan.fan_in = 3;
+    run_or_resume(input, independent, derived_spec, independent_plan);
+    check_committed_shape(derived_job, derived_plan, data.size(), derived_columns);
+    check_committed_shape(independent, independent_plan, data.size(), derived_columns);
+    {
+        const auto left = export_committed(derived_job, temp.path / "derived.csv",
+                                           derived_plan, true);
+        const auto right = export_committed(independent, temp.path / "independent.csv",
+                                            independent_plan, true);
+        check(left.result_digest == right.result_digest,
+              "derived CSV equals an independent fresh run of the same specification");
+    }
+
+    // The source job keeps its own prefix and generation.
+    const auto source_after = inspect_job(source_job, source_plan, true).manifest;
+    check(source_after.generation == source_manifest.generation &&
+              source_after.committed == source_manifest.committed,
+          "derivation never advances the source job");
+
+    // Incompatible orders and missing columns are rejected before any target
+    // directory or progress file exists.
+    struct Reject {
+        WindowSpec spec;
+        std::string_view part;
+    };
+    auto bad_partition = derived_spec;
+    bad_partition.partition = "k";
+    auto bad_order = derived_spec;
+    bad_order.order = "amount";
+    auto bad_direction = derived_spec;
+    bad_direction.direction = Direction::descending;
+    auto bad_nulls = derived_spec;
+    bad_nulls.nulls = NullOrder::first;
+    auto bad_column = parse_spec(
+        "partition=p\norder=k\nframe=rows,preceding:1,following:2\nproject=unused\n"
+        "functions=count:unused:cu\n");
+    const Reject reject_cases[]{
+        {bad_partition, "partition column"},
+        {bad_order, "order column"},
+        {bad_direction, "sort direction"},
+        {bad_nulls, "sort direction"},
+        {bad_column, "absent from the source ordered data"},
+    };
+    for (std::size_t index = 0; index < std::size(reject_cases); ++index) {
+        const auto target = temp.path / ("reject-" + std::to_string(index));
+        rejects<std::invalid_argument>(
+            [&] { derive_or_resume(source_job, target, reject_cases[index].spec, derived_plan,
+                                   false); },
+            reject_cases[index].part);
+        check(!fs::exists(target), "incompatible derivation leaves no target directory");
+    }
+
+    // A second derivation chained through the first still resolves to the
+    // original order and matches an independent run.
+    auto chain_spec = parse_spec(
+        "partition=p\norder=k\nframe=rows,unbounded_preceding,current\nproject=weight\n"
+        "functions=row_number:rn,count:amount:ca,count_all:n,sum:weight:sw\n");
+    constexpr std::size_t chain_columns = output_receipt_columns + 1 + 4;
+    const auto chained_job = temp.path / "chained";
+    auto chain_plan = plan(13, chain_spec, false);
+    chain_plan.fan_in = 2;
+    derive_or_resume(derived_job, chained_job, chain_spec, chain_plan, false);
+    {
+        File source_order(ordered_path(source_job), File::Mode::read);
+        File chained_order(ordered_path(chained_job), File::Mode::read);
+        check(hash_file(source_order) == hash_file(chained_order),
+              "chained derivation still reuses the original ordered rows");
+    }
+    check_committed_shape(chained_job, chain_plan, data.size(), chain_columns);
+    {
+        const auto chain_reference = temp.path / "chain-reference";
+        const auto reference_plan = plan(3, chain_spec, false);
+        run_or_resume(input, chain_reference, chain_spec, reference_plan);
+        const auto left = export_committed(chained_job, temp.path / "chained.csv",
+                                           chain_plan, true);
+        const auto right = export_committed(chain_reference, temp.path / "chain-reference.csv",
+                                            reference_plan, true);
+        check(left.result_digest == right.result_digest,
+              "chained derivation matches an independent fresh run");
+    }
+}
+
+void derived_resume() {
+    TestDirectory temp;
+    const auto data = dataset(277);
+    constexpr std::size_t pieces[] = {11, 29};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    auto source_spec = window();
+    const auto source_job = temp.path / "source";
+    run_or_resume(input, source_job, source_spec, plan(7, source_spec, true));
+
+    const auto derived_spec = parse_spec(
+        "partition=p\norder=k\nframe=rows,preceding:2,following:1\nproject=weight\n"
+        "functions=sum:amount:total,count_all:n,row_number:rn,dense_rank:d\n");
+    constexpr std::size_t derived_columns = output_receipt_columns + 1 + 4;
+    const auto derived_job = temp.path / "derived";
+    auto options = plan(9, derived_spec, true);
+
+    fault_child_derive(source_job, derived_job, derived_spec, options, Event::output_synced, 1);
+    auto state = inspect_job(derived_job, options, true).manifest;
+    check(state.phase == Phase::ordered && state.committed == 1 && state.generation == 2,
+          "derived checkpoint publishes exactly one prefix partition");
+    const auto prefix = export_committed(derived_job, temp.path / "prefix.csv", options);
+    check(prefix.rows == state.committed_rows && prefix.rows < data.size(),
+          "derived prefix export excludes the staged suffix");
+
+    // Resuming continues from the first missing partition and finishes.
+    auto resumed = derive_or_resume(source_job, derived_job, derived_spec, options, true);
+    check(resumed.resumed_at == 1 && resumed.manifest.phase == Phase::complete &&
+              resumed.metrics.initial_runs == 0,
+          "derived resume starts at the first missing partition");
+    check_committed_shape(derived_job, options, data.size(), derived_columns);
+
+    // Re-resuming a complete derived job is a no-op with its own identity.
+    auto again = derive_or_resume(source_job, derived_job, derived_spec, options, true);
+    check(again.manifest.generation == resumed.manifest.generation &&
+              again.manifest.prefix_digest == resumed.manifest.prefix_digest,
+          "complete derived resume does not advance the job");
+
+    // The finished derived output equals an independent fresh run row for row.
+    const auto reference = temp.path / "reference";
+    const auto reference_plan = plan(4, derived_spec, false);
+    run_or_resume(input, reference, derived_spec, reference_plan);
+    const auto left = export_committed(derived_job, temp.path / "resumed.csv", options, true);
+    const auto right = export_committed(reference, temp.path / "reference.csv", reference_plan,
+                                        true);
+    check(left.result_digest == right.result_digest,
+          "resumed derived output equals an independent fresh run");
+}
+
 } // namespace
 
 int main() {
@@ -544,7 +752,9 @@ int main() {
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
-        std::pair{"checksum_and_empty", &checksum_and_empty}
+        std::pair{"checksum_and_empty", &checksum_and_empty},
+        std::pair{"derived_window", &derived_window},
+        std::pair{"derived_resume", &derived_resume}
     };
     unsigned fail = 0;
     for (const auto& [name, test] : tests) {

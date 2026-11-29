@@ -17,10 +17,12 @@ add_library(windowkiln
     spill/vector.cpp
     spill/catalog.cpp
     spill/job.cpp
+    spill/linkage.cpp
     spill/audit.cpp
     frame/cursor.cpp
     execute/result.cpp
-    execute/engine.cpp)
+    execute/engine.cpp
+    execute/derive.cpp)
 target_compile_features(windowkiln PUBLIC cxx_std_20)
 target_include_directories(windowkiln PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(windowkiln PRIVATE OpenSSL::Crypto)

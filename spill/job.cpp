@@ -3,6 +3,10 @@
 #include "bind/spec.hpp"
 #include "sort/order.hpp"
 
+#include <cerrno>
+#include <system_error>
+#include <unistd.h>
+
 namespace wk {
 namespace {
 
@@ -140,6 +144,38 @@ void replace_manifest(const fs::path& root, const Manifest& manifest, Metrics& m
     remove_temporary(&metrics, prior);
 }
 
+void copy_order_file(const fs::path& source, const fs::path& target, Metrics& metrics) {
+    File input(source, File::Mode::read, nullptr, &metrics);
+    File output(target, File::Mode::create, nullptr, &metrics);
+    std::array<Byte, 4096> buffer{};
+    const auto length = input.size();
+    for (std::uint64_t offset = 0; offset < length;) {
+        const auto count = std::min<std::uint64_t>(length - offset, buffer.size());
+        auto chunk = std::span(buffer).first(as_size(count));
+        input.read_exact(offset, chunk);
+        output.write_exact(offset, chunk);
+        offset += count;
+    }
+    output.sync();
+}
+
+void link_order_file(const fs::path& source, const fs::path& target, const Digest& expected,
+                     Metrics& metrics) {
+    // Reusing the sealed WKO1 inode preserves the published order without
+    // rescanning rows. A cross-device link falls back to a verified byte copy.
+    if (::link(source.c_str(), target.c_str()) != 0) {
+        if (errno != EXDEV) {
+            throw std::system_error(errno, std::generic_category(),
+                                    "link ordered file " + source.string());
+        }
+        copy_order_file(source, target, metrics);
+    }
+    File linked(target, File::Mode::read, nullptr, &metrics);
+    if (hash_file(linked) != expected) {
+        throw FormatError("derived ordered file SHA-256 differs from the source job");
+    }
+}
+
 void erase_sort_workspace(const fs::path& root, Metrics& metrics) {
     const auto runs = sort_directory(root);
     if (fs::is_directory(runs)) {
@@ -226,6 +262,69 @@ Manifest create_job(const fs::path& root, const BoundWindow& bound, const JobIde
     manifest.page_rows = page_rows;
     manifest.input_bytes = input_bytes;
     manifest.input_rows = input_rows;
+    replace_manifest(root, manifest, metrics);
+    return manifest;
+}
+
+Manifest create_derived_job(const fs::path& root, const fs::path& source_root,
+                            const BoundWindow& bound, const JobIdentity& identity,
+                            const Manifest& source, const OrderLinkage& linkage,
+                            std::uint32_t page_rows, Metrics& metrics) {
+    if (fs::exists(manifest_path(root))) {
+        throw std::invalid_argument("job already exists; use resume");
+    }
+    for (const auto& entry : fs::directory_iterator(root)) {
+        const auto name = entry.path().filename();
+        if (name != ".lock" && name != "bound.wkb" && name != "segments" &&
+            name != "prefix.wkj" && name != "manifest.wkm.stage" &&
+            name != "link.wkl" && name != "rows.wko" && name != "partitions.wko") {
+            throw std::invalid_argument("job directory contains files from another workflow");
+        }
+    }
+    if (fs::is_directory(segment_directory(root)) && !fs::is_empty(segment_directory(root))) {
+        throw std::invalid_argument("uninitialized job contains output segments");
+    }
+    if (source.phase == Phase::preparing ||
+        source.identity.input != linkage.identity.input ||
+        source.order_digest != linkage.order_digest ||
+        source.catalog_digest != linkage.catalog_digest) {
+        throw FormatError("ordered linkage does not match the published source job");
+    }
+    erase_file(bound_path(root), &metrics);
+    erase_file(journal_path(root), &metrics);
+    erase_file(staged_manifest_path(root), &metrics);
+    erase_file(linkage_path(root), &metrics);
+    erase_file(ordered_path(root), &metrics);
+    erase_file(catalog_path(root), &metrics);
+    fs::create_directory(segment_directory(root));
+
+    // Reuse the source order inodes (or a verified copy) before any derived
+    // publication, so a failed reuse leaves no visible derived progress.
+    link_order_file(ordered_path(source_root), ordered_path(root), linkage.order_digest, metrics);
+    link_order_file(catalog_path(source_root), catalog_path(root), linkage.catalog_digest,
+                    metrics);
+    sync_directory(root);
+
+    const auto text = encode_bound_spec(bound);
+    write_durable(bound_path(root), std::as_bytes(std::span(text)), &metrics);
+    File journal(journal_path(root), File::Mode::create, nullptr, &metrics);
+    journal.sync();
+    write_linkage(root, linkage, metrics);
+    sync_directory(root);
+    // The linked WKO1 pages count toward the derived job's logical on-disk
+    // footprint even though their inodes are shared with the source job.
+    record_space(root, metrics);
+
+    Manifest manifest;
+    manifest.identity = identity;
+    manifest.order_digest = linkage.order_digest;
+    manifest.catalog_digest = linkage.catalog_digest;
+    manifest.page_rows = page_rows;
+    manifest.input_bytes = source.input_bytes;
+    manifest.input_rows = source.input_rows;
+    manifest.partitions = source.partitions;
+    manifest.phase = source.partitions == 0 ? Phase::complete : Phase::ordered;
+    manifest.generation = 1;
     replace_manifest(root, manifest, metrics);
     return manifest;
 }

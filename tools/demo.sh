@@ -80,3 +80,35 @@ grep -q '"resume_partition":2' "$work/resume.json"
     tee "$work/resumed-export.json"
 cmp -- "$work/spill.csv" "$work/resumed.csv"
 sha256sum "$work/high.csv" "$work/spill.csv" "$work/resumed.csv"
+
+# Derive an independent window from the published order with a new frame and
+# function set. It creates no sort runs and must match an independent fresh run.
+cat > "$work/derived.wks" <<'EOF'
+partition=p
+order=k
+frame=rows,preceding:1,following:2
+project=amount
+functions=row_number:rn,rank:r,count:weight:cw,sum:weight:sw,count_all:n
+EOF
+"$wk" derive --source "$work/spill" --spec "$work/derived.wks" --job "$work/derived" \
+    "${tight[@]}" | tee "$work/derive.json"
+grep -q '"initial_runs":0,"merge_rounds":0,"merged_runs":0' "$work/derive.json"
+test -f "$work/derived/link.wkl"
+"$wk" run --input "$input" --spec "$work/derived.wks" --job "$work/derived-ref" \
+    --page-rows 5 --memory-bytes 200000 --fan-in 3 > "$work/derived-ref.json"
+"$wk" export --job "$work/derived" --output "$work/derived.csv" --require-complete > /dev/null
+"$wk" export --job "$work/derived-ref" --output "$work/derived-ref.csv" --require-complete > /dev/null
+cmp -- "$work/derived.csv" "$work/derived-ref.csv"
+"$wk" inspect --job "$work/derived" --verify --pages > "$work/derived-inspect.ndjson"
+# Stopping and resuming the derived job leaves the source job's generation untouched.
+src_before=$("$wk" inspect --job "$work/spill" | sed 's/.*"generation":\([0-9]*\).*/\1/')
+stop_at "$wk" derive --source "$work/spill" --spec "$work/derived.wks" --job "$work/derived-stop" \
+    "${tight[@]}" --stop-after output:1
+"$wk" derive --resume --source "$work/spill" --spec "$work/derived.wks" \
+    --job "$work/derived-stop" "${tight[@]}" > "$work/derived-resume.json"
+grep -q '"resume_partition":1' "$work/derived-resume.json"
+"$wk" export --job "$work/derived-stop" --output "$work/derived-stop.csv" --require-complete > /dev/null
+cmp -- "$work/derived.csv" "$work/derived-stop.csv"
+src_after=$("$wk" inspect --job "$work/spill" | sed 's/.*"generation":\([0-9]*\).*/\1/')
+test "$src_before" = "$src_after"
+echo "derived windows verified against independent runs without advancing the source"

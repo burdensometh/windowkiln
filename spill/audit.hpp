@@ -32,9 +32,11 @@ using PageVisitor = std::function<void(const PageObservation&)>;
 std::string_view page_role_name(PageRole role);
 
 PageAudit audit_published_pages(const fs::path& root, const Manifest& manifest,
-                                const BoundWindow& bound, Budget& memory, Metrics& metrics,
+                                const BoundWindow& bound, const JobIdentity* order_identity,
+                                std::uint32_t order_page_rows, Budget& memory, Metrics& metrics,
                                 const Hooks* hooks, const PageVisitor& visitor);
 RunAudit audit_run(const fs::path& path, const Manifest& manifest, const BoundWindow& bound,
+                   const JobIdentity* order_identity, std::uint32_t order_page_rows,
                    Budget& memory, const Hooks* hooks, const PageVisitor& visitor);
 
 } // namespace wk

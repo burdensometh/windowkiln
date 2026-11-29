@@ -37,6 +37,7 @@ void evaluate_partition(PartitionReader& partition, const BoundWindow& bound,
 void read_result_segment(const fs::path& path, const JobIdentity& identity,
                          const BoundWindow& bound, const CommittedPartition& commit,
                          PartitionReader& partition, std::uint32_t page_rows, Budget& memory,
-                         Metrics& metrics, const Hooks* hooks, const ResultVisitor& visitor = {});
+                         Metrics& metrics, const Hooks* hooks, const ResultVisitor& visitor = {},
+                         const BoundWindow* order_bound = nullptr);
 
 } // namespace wk

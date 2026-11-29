@@ -1,4 +1,5 @@
 #include "execute/engine.hpp"
+#include "execute/derive.hpp"
 
 #include <charconv>
 #include <iostream>
@@ -15,9 +16,16 @@ constexpr std::string_view help = R"(WindowKiln v1
   wk bind    --input FILE --spec FILE [--memory-bytes N] [--page-rows N] [--fan-in N] [--batches]
   wk run     --input FILE --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
   wk resume  --input FILE --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
+  wk derive  --source DIR --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
+  wk derive  --resume --source DIR --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
   wk inspect --job DIR [--verify] [--partitions] [--pages] [--memory-bytes N]
   wk inspect --job DIR --run FILE [--pages] [--memory-bytes N]
   wk export  --job DIR --output FILE [--require-complete] [--memory-bytes N]
+
+A derived window reuses a source job's published ordered rows: the original
+input is never rescanned and no sort runs are created. It must keep the source
+partition column, order column, direction and NULL placement, and may only
+project or aggregate columns present in the source ordered data.
 
 Events are initial-run, order-files, output, prefix, and manifest. N is the zero-based
 run or partition ordinal (the merge round for order-files). A stop exits 86.
@@ -30,7 +38,7 @@ Inspect emits one JSON line per requested partition or page before its summary.
 
 bool is_flag(std::string_view option) {
     return option == "--verify" || option == "--partitions" || option == "--pages" ||
-           option == "--require-complete" || option == "--batches";
+           option == "--require-complete" || option == "--batches" || option == "--resume";
 }
 
 bool allowed(std::string_view action, std::string_view option) {
@@ -43,6 +51,10 @@ bool allowed(std::string_view action, std::string_view option) {
     }
     if (action == "export") {
         return option == "--output" || option == "--require-complete";
+    }
+    if (action == "derive") {
+        return option == "--source" || option == "--spec" || option == "--page-rows" ||
+               option == "--fan-in" || option == "--stop-after" || option == "--resume";
     }
     return option == "--input" || option == "--spec" || option == "--page-rows" ||
            option == "--fan-in" || (action != "bind" && option == "--stop-after") ||
@@ -325,6 +337,23 @@ void execute(std::string_view action, const Options& options) {
                   << "}\n";
         return;
     }
+    if (action == "derive") {
+        Hooks hooks;
+        if (options.contains("--stop-after")) {
+            hooks = stop_hook(required(options, "--stop-after"));
+            plan.hooks = &hooks;
+        }
+        const bool resume = options.contains("--resume");
+        auto report = derive_or_resume(required(options, "--source"), job,
+                                       read_spec(required(options, "--spec")), plan, resume);
+        std::cout << "{\"job\":";
+        manifest_json(report.manifest);
+        std::cout << ",\"derived\":true,\"resume_partition\":" << report.resumed_at
+                  << ",\"plan\":";
+        plan_json(report.plan);
+        std::cout << ",\"metrics\":" << metrics_json(report.metrics) << "}\n";
+        return;
+    }
 
     Hooks hooks;
     if (options.contains("--stop-after")) {
@@ -350,7 +379,7 @@ int main(int argc, char** argv) {
     }
     try {
         if (action != "bind" && action != "run" && action != "resume" && action != "inspect" &&
-            action != "export") {
+            action != "export" && action != "derive") {
             usage("unknown action " + std::string(action));
         }
         execute(action, parse(argc, argv, action));
