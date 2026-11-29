@@ -23,8 +23,21 @@ PeerSpan PeerCursor::group_at(std::uint64_t local) {
     return *group_;
 }
 
+GroupLocator::GroupLocator(PartitionReader& reader) : reader_(reader), peers_(reader) {}
+
+std::uint64_t GroupLocator::first_row(std::uint64_t group) {
+    if (group < group_) {
+        throw std::logic_error("group locator requires a non-decreasing group index");
+    }
+    while (group_ < group && row_ < reader_.size()) {
+        row_ = peers_.group_at(row_).end;
+        ++group_;
+    }
+    return row_;
+}
+
 FrameCursor::FrameCursor(PartitionReader& reader, const BoundWindow& bound)
-    : reader_(reader), bound_(bound), peers_(reader) {}
+    : reader_(reader), bound_(bound), peers_(reader), group_start_(reader), group_end_(reader) {}
 
 FrameSpan FrameCursor::rows_span(std::uint64_t local) const {
     const auto& spec = bound_.spec.frame;
@@ -97,13 +110,44 @@ FrameSpan FrameCursor::range_span(const PeerSpan& peer) {
     return {endpoint(spec.start, false), endpoint(spec.end, true)};
 }
 
+FrameSpan FrameCursor::groups_span(const PeerSpan& peer) {
+    const auto& spec = bound_.spec.frame;
+    const auto group = static_cast<Wide>(peer.dense_rank - 1);
+    const auto limit = static_cast<Wide>(reader_.size());
+    const auto edge = [&](const FrameBound& bound, bool upper) {
+        const auto target = group + relative_offset(bound) + (upper ? 1 : 0);
+        if (target <= 0) {
+            return std::uint64_t{0};
+        }
+        // The group count never exceeds the row count, so a target clamped to
+        // the partition size still resolves to the partition edge.
+        const auto index = static_cast<std::uint64_t>(std::min(target, limit));
+        return (upper ? group_end_ : group_start_).first_row(index);
+    };
+    // Group endpoints select whole peer groups; intersecting the logical
+    // half-open group interval with the partition may leave an empty frame.
+    const auto begin = spec.start.kind == BoundKind::unbounded_preceding
+                           ? std::uint64_t{0}
+                           : edge(spec.start, false);
+    const auto end = spec.end.kind == BoundKind::unbounded_following
+                         ? reader_.size()
+                         : edge(spec.end, true);
+    return {begin, end};
+}
+
 std::optional<FramedRow> FrameCursor::next() {
     if (next_ == reader_.size()) {
         return std::nullopt;
     }
     const auto local = next_;
     const auto peer = peers_.group_at(local);
-    const auto frame = bound_.spec.frame.unit == FrameUnit::rows ? rows_span(local) : range_span(peer);
+    FrameSpan frame;
+    switch (bound_.spec.frame.unit) {
+    case FrameUnit::rows: frame = rows_span(local); break;
+    case FrameUnit::range: frame = range_span(peer); break;
+    case FrameUnit::groups: frame = groups_span(peer); break;
+    default: throw std::logic_error("unknown frame unit in frame resolver");
+    }
     if (frame.begin > frame.end || frame.end > reader_.size()) {
         throw std::logic_error("frame resolver returned a reversed or exterior span");
     }

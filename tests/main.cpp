@@ -155,7 +155,8 @@ Wide test_delta(FrameBound bound) {
 }
 
 int compare_bound(const InputRow& current, const InputRow& candidate, std::size_t row,
-                  std::size_t test, FrameBound endpoint, const WindowSpec& spec) {
+                  std::size_t test, FrameBound endpoint, const WindowSpec& spec,
+                  const std::vector<std::size_t>& group_index) {
     if (endpoint.kind == BoundKind::unbounded_preceding) {
         return 1;
     }
@@ -165,6 +166,8 @@ int compare_bound(const InputRow& current, const InputRow& candidate, std::size_
     Wide distance;
     if (spec.frame.unit == FrameUnit::rows) {
         distance = static_cast<Wide>(test) - row;
+    } else if (spec.frame.unit == FrameUnit::groups) {
+        distance = static_cast<Wide>(group_index[test]) - static_cast<Wide>(group_index[row]);
     } else if (current.k && candidate.k) {
         distance = static_cast<Wide>(*candidate.k) - *current.k;
         if (spec.direction == Direction::descending) {
@@ -196,6 +199,12 @@ std::vector<Expected> oracle(const std::vector<InputRow>& data, const WindowSpec
         while (end < order.size() && data[order[start]].p == data[order[end]].p) {
             ++end;
         }
+        // Peer groups are consecutive equal-key runs; two NULL keys are equal.
+        std::vector<std::size_t> group_index(end - start);
+        for (std::size_t at = 1; at < group_index.size(); ++at) {
+            group_index[at] = group_index[at - 1] +
+                (key_cmp(data[order[start + at - 1]].k, data[order[start + at]].k, spec) != 0);
+        }
         for (auto at = start; at < end; ++at) {
             const auto row = at - start;
             const auto& current = data[order[at]];
@@ -213,9 +222,9 @@ std::vector<Expected> oracle(const std::vector<InputRow>& data, const WindowSpec
             for (auto other = start; other < end; ++other) {
                 const auto& candidate = data[order[other]];
                 const auto lower = compare_bound(current, candidate, row, other - start,
-                                                  spec.frame.start, spec);
+                                                  spec.frame.start, spec, group_index);
                 const auto upper = compare_bound(current, candidate, row, other - start,
-                                                  spec.frame.end, spec);
+                                                  spec.frame.end, spec, group_index);
                 lo += lower < 0;
                 hi += upper <= 0;
                 auto position = key_cmp(candidate.k, current.k, spec);
@@ -331,7 +340,14 @@ void all_frame_semantics() {
         {FrameUnit::range, {BoundKind::following, extreme}, {BoundKind::unbounded_following}},
         {FrameUnit::range, {BoundKind::preceding, extreme}, {BoundKind::following, extreme}},
         {FrameUnit::range, {BoundKind::following, 3}, {BoundKind::following, 4}},
-        {FrameUnit::range, {BoundKind::preceding, 4}, {BoundKind::preceding, 3}}
+        {FrameUnit::range, {BoundKind::preceding, 4}, {BoundKind::preceding, 3}},
+        {FrameUnit::groups, {BoundKind::preceding, 2}, {BoundKind::following, 4}},
+        {FrameUnit::groups, {BoundKind::current}, {BoundKind::current}},
+        {FrameUnit::groups, {BoundKind::preceding, 1}, {BoundKind::preceding, 1}},
+        {FrameUnit::groups, {BoundKind::following, 3}, {BoundKind::following, 4}},
+        {FrameUnit::groups, {BoundKind::preceding, extreme}, {BoundKind::preceding, extreme - 1}},
+        {FrameUnit::groups, {BoundKind::following, extreme}, {BoundKind::following, extreme}},
+        {FrameUnit::groups, {BoundKind::unbounded_preceding}, {BoundKind::unbounded_following}}
     };
     for (const auto direction : {Direction::ascending, Direction::descending}) {
         for (std::size_t variant = 0; variant < std::size(frames); ++variant) {
@@ -481,6 +497,43 @@ void recovery_cuts() {
           finished.manifest.prefix_digest == resumed.manifest.prefix_digest, "complete resume advanced");
 }
 
+void groups_recovery() {
+    TestDirectory temp;
+    const auto data = dataset(803);
+    constexpr std::size_t pieces[] = {13, 23, 151};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    auto spec = window();
+    spec.frame = {FrameUnit::groups, {BoundKind::preceding, 3}, {BoundKind::following, 2}};
+    const auto options = plan(7, spec, true);
+    const auto job = temp.path / "job";
+
+    fault_child(input, job, spec, options, Event::output_synced, 1);
+    auto state = inspect_job(job, options, true).manifest;
+    check(state.phase == Phase::ordered && state.committed == 1 &&
+          fs::exists(staged_result_path(job, 1, 3)), "groups cut before segment replace");
+
+    // A stored GROUPS job keeps its own identity: frozen ROWS or RANGE
+    // specifications do not match its manifest and cannot resume it.
+    auto frozen = window();
+    rejects<FormatError>([&] { run_or_resume(input, job, frozen, options, true); },
+                         "specification");
+    auto ranged = spec;
+    ranged.frame = {FrameUnit::range, {BoundKind::preceding, 3}, {BoundKind::following, 2}};
+    rejects<FormatError>([&] { run_or_resume(input, job, ranged, options, true); },
+                         "specification");
+
+    // Resuming re-verifies the committed GROUPS frames before continuing.
+    auto resumed = run_or_resume(input, job, spec, options, true);
+    check(resumed.resumed_at == 1 && resumed.manifest.phase == Phase::complete,
+          "groups resume did not continue at the first missing partition");
+    verify_oracle(job, options, oracle(data, spec));
+    auto again = run_or_resume(input, job, spec, options, true);
+    check(again.manifest.generation == resumed.manifest.generation &&
+          again.manifest.prefix_digest == resumed.manifest.prefix_digest,
+          "completed groups job advanced on reopen");
+}
+
 void flip_byte(const fs::path& path, std::uint64_t offset) {
     File file(path, File::Mode::update);
     std::array<Byte, 1> byte{};
@@ -544,6 +597,7 @@ int main() {
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
+        std::pair{"groups_recovery", &groups_recovery},
         std::pair{"checksum_and_empty", &checksum_and_empty}
     };
     unsigned fail = 0;

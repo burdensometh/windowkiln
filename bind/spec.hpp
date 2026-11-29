@@ -8,7 +8,7 @@ namespace wk {
 
 enum class Direction : std::uint8_t { ascending, descending };
 enum class NullOrder : std::uint8_t { first, last };
-enum class FrameUnit : std::uint8_t { rows, range };
+enum class FrameUnit : std::uint8_t { rows, range, groups };
 enum class BoundKind : std::uint8_t {
     unbounded_preceding, preceding, current, following, unbounded_following
 };

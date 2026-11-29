@@ -87,15 +87,26 @@ std::string endpoint_text(FrameBound end) {
     throw std::logic_error("unknown frame endpoint");
 }
 
+std::string_view unit_text(FrameUnit unit) {
+    switch (unit) {
+    case FrameUnit::rows: return "rows";
+    case FrameUnit::range: return "range";
+    case FrameUnit::groups: return "groups";
+    }
+    throw std::logic_error("unknown frame unit");
+}
+
 FrameSpec parse_frame(std::string_view value) {
     Tokens tokens(value, ',');
     const auto unit = tokens.next();
     const auto start = tokens.next();
     const auto end = tokens.next();
-    if (!unit || !start || !end || tokens.next() || (*unit != "rows" && *unit != "range")) {
-        bad("frame takes rows|range,start,end");
+    if (!unit || !start || !end || tokens.next() ||
+        (*unit != "rows" && *unit != "range" && *unit != "groups")) {
+        bad("frame takes rows|range|groups,start,end");
     }
-    return {*unit == "rows" ? FrameUnit::rows : FrameUnit::range,
+    return {*unit == "rows" ? FrameUnit::rows
+                           : *unit == "range" ? FrameUnit::range : FrameUnit::groups,
             parse_endpoint(*start), parse_endpoint(*end)};
 }
 
@@ -148,7 +159,8 @@ void normalize(FrameBound& bound) {
 }
 
 void validate_frame(FrameSpec& frame) {
-    if (frame.unit != FrameUnit::rows && frame.unit != FrameUnit::range) {
+    if (frame.unit != FrameUnit::rows && frame.unit != FrameUnit::range &&
+        frame.unit != FrameUnit::groups) {
         bad("invalid frame unit");
     }
     normalize(frame.start);
@@ -367,7 +379,7 @@ std::string encode_bound_spec(const BoundWindow& bound) {
     if (spec.nulls == NullOrder::first) {
         out << "nulls=first\n";
     }
-    out << "frame=" << (spec.frame.unit == FrameUnit::rows ? "rows" : "range") << ','
+    out << "frame=" << unit_text(spec.frame.unit) << ','
         << endpoint_text(spec.frame.start) << ',' << endpoint_text(spec.frame.end) << "\nproject=";
     separator = "";
     for (const auto& field : spec.project) {
