@@ -10,19 +10,43 @@ OrderedAssembler::OrderedAssembler(const OrderedFiles& paths, const JobIdentity&
             {PageRole::ordered, identity, 0, 1,
              static_cast<std::uint32_t>(bound.scan_slots.size() + 1), plan.page_rows},
             order_fields(bound), memory, metrics),
-      catalog_(paths.catalog_path, identity, memory, metrics), expected_(paths.rows) {}
+      catalog_(paths.catalog_path, identity,
+               static_cast<std::uint32_t>(bound.partition_count()), memory, metrics),
+      expected_(paths.rows) {}
 
 void OrderedAssembler::append(const OrderKey& key, std::span<const Cell> cells) {
     if (cells.size() != bound_.scan_slots.size() || next_ >= expected_ ||
-        key.ordinal >= expected_ || cells[bound_.partition_slot] != key.partition ||
-        cells[bound_.order_slot] != key.order || (previous_ && !less_(*previous_, key))) {
+        key.ordinal >= expected_ ||
+        (previous_ && !less_(*previous_, key))) {
         throw FormatError("ordered assembly received an invalid projected row or ordering key");
     }
-    if (current_.rows != 0 && current_.key != key.partition) {
-        catalog_.append(current_);
-        current_ = {catalog_.partitions(), next_, 0, key.partition};
+    for (std::size_t index = 0; index < bound_.partition_count(); ++index) {
+        if (cells[bound_.partition_slot_at(index)] != key.partition[index]) {
+            throw FormatError("ordered assembly received an invalid projected partition key");
+        }
     }
-    current_.key = key.partition;
+    if (cells[bound_.order_slot] != key.order) {
+        throw FormatError("ordered assembly received an invalid projected order key");
+    }
+    if (current_.rows != 0) {
+        bool same_partition = true;
+        for (std::size_t index = 0; index < bound_.partition_count(); ++index) {
+            if (current_.partition[index] != key.partition[index]) {
+                same_partition = false;
+                break;
+            }
+        }
+        if (!same_partition) {
+            catalog_.append({current_.ordinal, current_.first_row, current_.rows,
+                             current_.partition[0], current_.partition[1]});
+            current_.ordinal = catalog_.partitions();
+            current_.first_row = next_;
+            current_.rows = 0;
+            current_.partition = key.partition;
+        }
+    } else {
+        current_.partition = key.partition;
+    }
     ++current_.rows;
     ++next_;
     previous_ = key;
@@ -40,7 +64,8 @@ void OrderedAssembler::finish() {
         throw FormatError("ordered assembly lost projected rows");
     }
     if (current_.rows != 0) {
-        catalog_.append(current_);
+        catalog_.append({current_.ordinal, current_.first_row, current_.rows,
+                         current_.partition[0], current_.partition[1]});
     }
     rows_.finish();
     catalog_.finish();

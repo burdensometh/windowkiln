@@ -84,18 +84,27 @@ public:
             throw FormatError("WKOUT1 segment rows are outside their frame stream");
         }
         const auto& peer = framed->peer;
+        const auto& bound = bound_;
         const auto value = [&](std::size_t column) { return batch.value(column, slot); };
-        const auto begin = *value(4);
-        const auto end = *value(5);
-        if (value(0) != key.partition || value(1) != key.order || value(2) != key.ordinal ||
-            value(3) != partition_.partition().ordinal || begin != framed->frame.begin ||
-            end != framed->frame.end ||
-            value(6) != peer.begin || value(7) != peer.end) {
+        const auto begin = *value(bound.frame_begin_receipt());
+        const auto end = *value(bound.frame_end_receipt());
+        for (std::size_t index = 0; index < bound.partition_count(); ++index) {
+            if (value(bound.partition_receipt(index)) != key.partition[index]) {
+                throw FormatError("WKOUT1 row partition key differs at local row " +
+                                  std::to_string(local));
+            }
+        }
+        if (value(bound.order_receipt()) != key.order ||
+            value(bound.ordinal_receipt()) != key.ordinal ||
+            value(bound.partition_ordinal_receipt()) != partition_.partition().ordinal ||
+            begin != framed->frame.begin || end != framed->frame.end ||
+            value(bound.peer_begin_receipt()) != peer.begin ||
+            value(bound.peer_end_receipt()) != peer.end) {
             throw FormatError("WKOUT1 row ordering, partition or receipt differs at local row " +
                               std::to_string(local));
         }
 
-        std::size_t index = output_receipt_columns;
+        std::size_t index = bound.first_projection_receipt();
         for (const auto projected : bound_.project_slots) {
             if (value(index++) != partition_.cell(local, projected)) {
                 throw FormatError("WKOUT1 projected value or validity disagrees with ordered row");
@@ -174,20 +183,22 @@ void evaluate_partition(PartitionReader& partition, const BoundWindow& bound,
             auto page = writer.payload();
             const auto slot = writer.slot();
             const auto& layout = writer.layout();
-            layout.put(page, 0, slot, key.partition);
-            layout.put(page, 1, slot, key.order);
-            layout.put(page, 2, slot, key.ordinal);
-            layout.put(page, 3, slot, partition_ordinal);
-            layout.put(page, 4, slot, row.frame.begin);
-            layout.put(page, 5, slot, row.frame.end);
-            layout.put(page, 6, slot, row.peer.begin);
-            layout.put(page, 7, slot, row.peer.end);
-            std::size_t output = output_receipt_columns;
+            std::size_t field = 0;
+            for (std::size_t index = 0; index < bound.partition_count(); ++index) {
+                layout.put(page, field++, slot, key.partition[index]);
+            }
+            layout.put(page, field++, slot, key.order);
+            layout.put(page, field++, slot, key.ordinal);
+            layout.put(page, field++, slot, partition_ordinal);
+            layout.put(page, field++, slot, row.frame.begin);
+            layout.put(page, field++, slot, row.frame.end);
+            layout.put(page, field++, slot, row.peer.begin);
+            layout.put(page, field++, slot, row.peer.end);
             for (const auto projected : bound.project_slots) {
-                layout.put(page, output++, slot, partition.cell(row.local, projected));
+                layout.put(page, field++, slot, partition.cell(row.local, projected));
             }
             for (const auto& call : bound.calls) {
-                layout.put(page, output++, slot, reduce.value(call, row));
+                layout.put(page, field++, slot, reduce.value(call, row));
             }
             writer.advance();
         }

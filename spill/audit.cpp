@@ -157,9 +157,13 @@ RunAudit audit_run(const fs::path& path, const Manifest& manifest, const BoundWi
         const auto& layout = reader.layout();
         auto payload = reader.payload();
         for (std::uint32_t row = 0; row < entry.rows; ++row) {
-            const OrderKey key{layout.get_int64(payload, 1 + bound.partition_slot, row),
-                               layout.get_int64(payload, 1 + bound.order_slot, row),
-                               layout.get_uint64(payload, 0, row)};
+            OrderKey key;
+            for (std::size_t index = 0; index < bound.partition_count(); ++index) {
+                key.partition[index] =
+                    layout.get_int64(payload, 1 + bound.partition_slot_at(index), row);
+            }
+            key.order = layout.get_int64(payload, 1 + bound.order_slot, row);
+            key.ordinal = layout.get_uint64(payload, 0, row);
             if (key.ordinal >= manifest.input_rows || (previous && !less(*previous, key))) {
                 throw FormatError("WKR1 row ordinal or ordering key violates the job comparator");
             }

@@ -30,9 +30,14 @@ OrderKey key_from(VectorPageReader& reader, const BoundWindow& bound, std::uint6
     const auto slot = reader.slot(row);
     const auto& layout = reader.layout();
     auto payload = reader.payload();
-    return {layout.get_int64(payload, 1 + bound.partition_slot, slot),
-            layout.get_int64(payload, 1 + bound.order_slot, slot),
-            layout.get_uint64(payload, 0, slot)};
+    OrderKey key;
+    for (std::size_t index = 0; index < bound.partition_count(); ++index) {
+        key.partition[index] =
+            layout.get_int64(payload, 1 + bound.partition_slot_at(index), slot);
+    }
+    key.order = layout.get_int64(payload, 1 + bound.order_slot, slot);
+    key.ordinal = layout.get_uint64(payload, 0, slot);
+    return key;
 }
 
 void copy_row(VectorPageReader& reader, std::uint64_t row, VectorPageWriter& writer) {
@@ -95,12 +100,21 @@ public:
     }
 
     void sort(Metrics& metrics) {
-        const auto partitions = columns_.column(bound_.partition_slot).view();
-        const auto orders = columns_.column(bound_.order_slot).view();
         const RowLess less(bound_, &metrics);
         std::sort(indexes_.begin(), indexes_.end(), [&](std::uint32_t left, std::uint32_t right) {
-            return less({partitions.value(left), orders.value(left), columns_.ordinal(left)},
-                        {partitions.value(right), orders.value(right), columns_.ordinal(right)});
+            OrderKey left_key;
+            OrderKey right_key;
+            for (std::size_t index = 0; index < bound_.partition_count(); ++index) {
+                left_key.partition[index] =
+                    columns_.column(bound_.partition_slot_at(index)).view().value(left);
+                right_key.partition[index] =
+                    columns_.column(bound_.partition_slot_at(index)).view().value(right);
+            }
+            left_key.order = columns_.column(bound_.order_slot).view().value(left);
+            right_key.order = columns_.column(bound_.order_slot).view().value(right);
+            left_key.ordinal = columns_.ordinal(left);
+            right_key.ordinal = columns_.ordinal(right);
+            return less(left_key, right_key);
         });
     }
 
@@ -124,8 +138,13 @@ public:
             for (std::size_t field = 0; field < cells.size(); ++field) {
                 cells[field] = columns_.column(field).view().value(row);
             }
-            writer.append({cells[bound_.partition_slot], cells[bound_.order_slot],
-                           columns_.ordinal(row)}, cells);
+            OrderKey key;
+            for (std::size_t index = 0; index < bound_.partition_count(); ++index) {
+                key.partition[index] = cells[bound_.partition_slot_at(index)];
+            }
+            key.order = cells[bound_.order_slot];
+            key.ordinal = columns_.ordinal(row);
+            writer.append(key, cells);
         }
     }
 
@@ -250,7 +269,8 @@ void materialize_resident(ProjectedScan& scan, const OrderedFiles& paths, const 
 } // namespace
 
 RowLess::RowLess(const BoundWindow& bound, Metrics* metrics)
-    : direction_(bound.spec.direction), nulls_(bound.spec.nulls), metrics_(metrics) {}
+    : direction_(bound.spec.direction), nulls_(bound.spec.nulls),
+      partition_count_(bound.partition_count()), metrics_(metrics) {}
 
 bool RowLess::order_less(Cell left, Cell right) const {
     if (!left || !right) {
@@ -266,8 +286,17 @@ bool RowLess::operator()(const OrderKey& left, const OrderKey& right) const {
     if (metrics_) {
         ++metrics_->sort_comparisons;
     }
-    if (left.partition != right.partition) {
-        return left.partition < right.partition;
+    for (std::size_t index = 0; index < partition_count_; ++index) {
+        if (left.partition[index] != right.partition[index]) {
+            // Partition keys always sort ascending with NULL first, independent of
+            // the order-key direction and NULL placement.
+            const Cell& a = left.partition[index];
+            const Cell& b = right.partition[index];
+            if (!a || !b) {
+                return !a && b.has_value();
+            }
+            return *a < *b;
+        }
     }
     if (left.order != right.order) {
         return order_less(left.order, right.order);
@@ -528,7 +557,15 @@ void OrderedReader::verify(CatalogReader& catalog, std::uint64_t expected_rows) 
                 }
                 end = checked_add(end, rows_.entry().bytes);
             }
-            if (found.partition != partition.key || found.ordinal >= expected_rows ||
+            bool partition_matches = true;
+            for (std::size_t index = 0; index < bound_.partition_count(); ++index) {
+                if (found.partition[index] !=
+                    (index == 0 ? partition.key : partition.key2)) {
+                    partition_matches = false;
+                    break;
+                }
+            }
+            if (!partition_matches || found.ordinal >= expected_rows ||
                 (previous && !less(*previous, found))) {
                 throw FormatError("WKO1 rows violate partition directory or stable order");
             }

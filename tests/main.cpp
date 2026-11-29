@@ -49,6 +49,7 @@ public:
 
 struct InputRow {
     Cell p;
+    Cell p2;
     Cell k;
     Cell a;
     Cell b;
@@ -56,7 +57,7 @@ struct InputRow {
 
 Schema schema() {
     // Keys occupy different physical slots from their canonical projected positions.
-    return {{"amount"}, {"k"}, {"unused", ColumnType::int64, false}, {"p"}, {"weight"}};
+    return {{"amount"}, {"k"}, {"unused", ColumnType::int64, false}, {"p"}, {"weight"}, {"p2"}};
 }
 
 WindowSpec window() {
@@ -64,6 +65,12 @@ WindowSpec window() {
         "partition=p\norder=k\nframe=rows,preceding:2,following:1\nproject=weight,amount\n"
         "functions=rank:r,count_all:n,sum:amount:s,count:amount:c,row_number:rn,"
         "dense_rank:d,sum:weight:t,count:weight:w\n");
+}
+
+WindowSpec composite_window() {
+    auto spec = window();
+    spec.partitions = {"p", "p2"};
+    return spec;
 }
 
 std::vector<InputRow> dataset(std::size_t count) {
@@ -93,7 +100,11 @@ std::vector<InputRow> dataset(std::size_t count) {
         if (i % 7) {
             b = static_cast<std::int64_t>(random() % 71) - 37;
         }
-        result.push_back({p, k, a, b});
+        Cell p2;
+        if (i % 4) {
+            p2 = static_cast<std::int64_t>(i % 3 == 0 ? 0 : random() % 5) - 2;
+        }
+        result.push_back({p, p2, k, a, b});
     }
     return result;
 }
@@ -101,10 +112,10 @@ std::vector<InputRow> dataset(std::size_t count) {
 void write_input(const fs::path& path, std::span<const InputRow> rows,
                  std::span<const std::size_t> pieces) {
     BatchWriter writer(path, schema());
-    writer.append(ColumnBatch(5, 0, 0));
+    writer.append(ColumnBatch(6, 0, 0));
     for (std::size_t first = 0, split = 0; first < rows.size(); ++split) {
         const auto count = std::min(rows.size() - first, pieces[split % pieces.size()]);
-        ColumnBatch batch(5, count, first);
+        ColumnBatch batch(6, count, first);
         for (std::size_t row = 0; row < count; ++row) {
             const auto& value = rows[first + row];
             batch.column(0).put(row, value.a);
@@ -112,11 +123,12 @@ void write_input(const fs::path& path, std::span<const InputRow> rows,
             batch.column(2).put(row, 400);
             batch.column(3).put(row, value.p);
             batch.column(4).put(row, value.b);
+            batch.column(5).put(row, value.p2);
         }
         writer.append(batch);
         first += count;
         if (split % 3 == 1) {
-            writer.append(ColumnBatch(5, 0, first));
+            writer.append(ColumnBatch(6, 0, first));
         }
     }
     writer.finish();
@@ -178,6 +190,25 @@ int compare_bound(const InputRow& current, const InputRow& candidate, std::size_
 }
 
 using Expected = std::array<std::optional<Wide>, 18>;
+using CompositeExpected = std::array<std::optional<Wide>, 19>;
+
+// Partition ordering with NULL first on every key component.
+bool partition_less(const InputRow& left, const InputRow& right) {
+    const auto component = [](Cell a, Cell b) {
+        if (!a || !b) {
+            return !a && b.has_value();
+        }
+        return *a < *b;
+    };
+    if (left.p != right.p) {
+        return component(left.p, right.p);
+    }
+    return component(left.p2, right.p2);
+}
+
+bool same_partition(const InputRow& left, const InputRow& right) {
+    return left.p == right.p && left.p2 == right.p2;
+}
 
 std::vector<Expected> oracle(const std::vector<InputRow>& data, const WindowSpec& spec) {
     std::vector<std::size_t> order(data.size());
@@ -267,6 +298,101 @@ void verify_oracle(const fs::path& job, const RunOptions& options,
     check(index == expected.size() && m.committed_rows == expected.size(), "oracle row count");
 }
 
+std::vector<CompositeExpected> composite_oracle(const std::vector<InputRow>& data,
+                                                const WindowSpec& spec) {
+    std::vector<std::size_t> order(data.size());
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        order[index] = index;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        const auto& left = data[a];
+        const auto& right = data[b];
+        if (same_partition(left, right)) {
+            return key_cmp(left.k, right.k, spec) < 0;
+        }
+        return partition_less(left, right);
+    });
+
+    std::vector<CompositeExpected> output;
+    for (std::size_t start = 0, partition = 0; start < order.size(); ++partition) {
+        std::size_t end = start + 1;
+        while (end < order.size() && same_partition(data[order[start]], data[order[end]])) {
+            ++end;
+        }
+        for (auto at = start; at < end; ++at) {
+            const auto row = at - start;
+            const auto& current = data[order[at]];
+            std::size_t lo = 0;
+            std::size_t hi = 0;
+            std::size_t peer_before = 0;
+            std::size_t equal = 0;
+            std::size_t groups_before = 0;
+            std::optional<Cell> last_group;
+            std::uint64_t physical = 0;
+            std::uint64_t present_a = 0;
+            std::uint64_t present_b = 0;
+            Wide total_a = 0;
+            Wide total_b = 0;
+            for (auto other = start; other < end; ++other) {
+                const auto& candidate = data[order[other]];
+                const auto lower = compare_bound(current, candidate, row, other - start,
+                                                  spec.frame.start, spec);
+                const auto upper = compare_bound(current, candidate, row, other - start,
+                                                  spec.frame.end, spec);
+                lo += lower < 0;
+                hi += upper <= 0;
+                auto position = key_cmp(candidate.k, current.k, spec);
+                peer_before += position < 0;
+                equal += position == 0;
+                if (position < 0 && (!last_group || candidate.k != *last_group)) {
+                    ++groups_before;
+                    last_group.emplace(candidate.k);
+                }
+                if (lower >= 0 && upper <= 0) {
+                    ++physical;
+                    if (candidate.a) {
+                        total_a += *candidate.a;
+                        ++present_a;
+                    }
+                    if (candidate.b) {
+                        total_b += *candidate.b;
+                        ++present_b;
+                    }
+                }
+            }
+            output.push_back({current.p, current.p2, current.k, order[at], partition, lo, hi,
+                              peer_before, peer_before + equal, current.b, current.a,
+                              peer_before + 1, physical,
+                              present_a ? std::optional<Wide>(total_a) : std::nullopt, present_a,
+                              row + 1, groups_before + 1,
+                              present_b ? std::optional<Wide>(total_b) : std::nullopt, present_b});
+        }
+        start = end;
+    }
+    return output;
+}
+
+void verify_composite_oracle(const fs::path& job, const RunOptions& options,
+                             const std::vector<CompositeExpected>& expected) {
+    std::size_t index = 0;
+    const auto m = visit_committed(job, options, [&](const ResultBatchView& batch) {
+        check(batch.columns() == CompositeExpected{}.size(), "composite output vector width");
+        for (std::size_t slot = 0; slot < batch.rows(); ++slot, ++index) {
+            const auto& row = expected.at(index);
+            for (std::size_t col = 0; col < row.size(); ++col) {
+                check(batch.value(col, slot) == row[col], "composite oracle mismatch at row " +
+                      std::to_string(index) + " field " + std::to_string(col));
+            }
+            check(batch.column<std::int64_t>(0).value(slot) == row[0] &&
+                  batch.column<std::int64_t>(1).value(slot) == row[1] &&
+                  batch.column<std::uint64_t>(3).value(slot) == row[3] &&
+                  batch.column<Wide>(13).value(slot) == row[13], "composite typed vector access");
+        }
+    });
+    check(index == expected.size() && m.committed_rows == expected.size(),
+          "composite oracle row count");
+}
+
 void column_and_binding() {
     TestDirectory temp;
     auto data = dataset(38);
@@ -288,10 +414,29 @@ void column_and_binding() {
     check(sliced.ordinal(0) == 7 && sliced.ordinal(10) == 17, "projected global ordinals");
 
     auto bound = bind_window(info.schema, window());
-    check(bound.partition_physical == 3 && bound.order_physical == 1 &&
+    check(bound.partition_physical == std::vector<std::uint16_t>{3} && bound.order_physical == 1 &&
           bound.scan_slots == std::vector<std::uint16_t>{3, 1, 4, 0}, "bound physical projection");
     check(bound.output_schema[12].type == ColumnType::int128 && bound.output_schema[12].nullable,
           "typed nullable SUM");
+    auto composite = bind_window(info.schema, composite_window());
+    check(composite.partition_physical == std::vector<std::uint16_t>{3, 5} &&
+          composite.partition_slot == std::vector<std::uint16_t>{0, 1} &&
+          composite.order_slot == 2 &&
+          composite.scan_slots == std::vector<std::uint16_t>{3, 5, 1, 4, 0},
+          "composite bound physical projection");
+    check(composite.output_schema.size() == bound.output_schema.size() + 1 &&
+          composite.output_schema[0].name == "partition_key" &&
+          composite.output_schema[1].name == "partition_key_2" &&
+          composite.output_schema[2].name == "order_key", "composite receipt schema");
+    check(composite.comparator != bound.comparator && composite.digest != bound.digest,
+          "composite window has its own identities");
+    auto duplicate = composite_window();
+    duplicate.partitions = {"p", "p"};
+    rejects<std::invalid_argument>([&] { bind_window(info.schema, duplicate); }, "distinct");
+    auto too_many = composite_window();
+    too_many.partitions = {"p", "p2", "weight"};
+    rejects<std::invalid_argument>([&] { bind_window(info.schema, too_many); },
+                                   "too many partition");
     auto serialized = encode_bound_spec(bound);
     auto explicit_policy = serialized + "nulls=last\n";
     check(decode_bound_spec(explicit_policy).digest == bound.digest, "normalized default NULL policy");
@@ -360,6 +505,105 @@ void all_frame_semantics() {
     }
 }
 
+void wait_child(pid_t child);
+void fault_child(const fs::path& input, const fs::path& job, const WindowSpec& spec,
+                 RunOptions options, Event cut, std::uint64_t ordinal, bool resume = false);
+
+void composite_partition_semantics() {
+    TestDirectory temp;
+    const auto data = dataset(907);
+    constexpr std::size_t first_split[] = {11, 61, 3, 171};
+    constexpr std::size_t second_split[] = {18, 21, 53};
+    const auto input = temp.path / "input";
+    const auto split = temp.path / "split";
+    write_input(input, data, first_split);
+    write_input(split, data, second_split);
+    const FrameSpec frames[] = {
+        {FrameUnit::rows, {BoundKind::preceding, 2}, {BoundKind::following, 4}},
+        {FrameUnit::rows, {BoundKind::unbounded_preceding}, {BoundKind::unbounded_following}},
+        {FrameUnit::range, {BoundKind::current}, {BoundKind::current}},
+        {FrameUnit::range, {BoundKind::preceding, 2}, {BoundKind::following, 8}}
+    };
+    for (const auto direction : {Direction::ascending, Direction::descending}) {
+        for (std::size_t variant = 0; variant < std::size(frames); ++variant) {
+            auto spec = composite_window();
+            spec.direction = direction;
+            spec.nulls = variant % 2 == 0 ? NullOrder::first : NullOrder::last;
+            spec.frame = frames[variant];
+            const auto id = "c" + std::to_string(variant) +
+                            (direction == Direction::ascending ? "a" : "d");
+            const auto direct = temp.path / (id + "-direct");
+            const auto spill = temp.path / (id + "-spill");
+            const auto big = plan(47, spec, false);
+            const auto tight = plan(7, spec, true);
+            run_or_resume(input, direct, spec, big);
+            auto external = run_or_resume(split, spill, spec, tight);
+            check(external.manifest.merge_rounds >= 2 &&
+                  external.metrics.peak_memory_bytes <= tight.memory_bytes,
+                  "composite external plan resource bound");
+            auto expected = composite_oracle(data, spec);
+            verify_composite_oracle(direct, big, expected);
+            verify_composite_oracle(spill, tight, expected);
+            const auto a = export_committed(direct, temp.path / (id + "-a.csv"), big, true);
+            const auto b = export_committed(spill, temp.path / (id + "-b.csv"), tight, true);
+            check(a.result_digest == b.result_digest,
+                  "composite CSV changes with pages, batches or memory");
+        }
+    }
+
+    // The single-key and two-key windows over the same rows are different partitions.
+    auto single_spec = window();
+    auto single_job = temp.path / "single";
+    auto composite_job = temp.path / "composite";
+    run_or_resume(input, single_job, single_spec, plan(47, single_spec, false));
+    run_or_resume(input, composite_job, composite_window(), plan(47, composite_window(), false));
+    const auto single_report = inspect_job(single_job, {}, false);
+    const auto composite_report = inspect_job(composite_job, {}, false);
+    check(single_report.manifest.partitions != composite_report.manifest.partitions,
+          "adding a partition key must change the partition directory");
+    check(composite_report.window.composite() && !single_report.window.composite(),
+          "reopened job reports its partition key width");
+    auto composite_bound = composite_report.window;
+    check(composite_bound.partition_physical == std::vector<std::uint16_t>{3, 5},
+          "reopened composite job retains both partition columns");
+    check(encode_bound_spec(composite_bound).find("partition=p,p2\n") != std::string::npos,
+          "canonical WKB1 carries the full partition tuple");
+}
+
+void composite_recovery_and_empty() {
+    TestDirectory temp;
+    constexpr std::size_t pieces[] = {13, 23, 151};
+    auto data = dataset(803);
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    auto spec = composite_window();
+    auto options = plan(7, spec, true);
+    const auto job = temp.path / "job";
+
+    fault_child(input, job, spec, options, Event::initial_run_synced, 0);
+    auto state = inspect_job(job, options, true).manifest;
+    check(state.phase == Phase::preparing, "composite pre-publication state");
+    fault_child(input, job, spec, options, Event::output_synced, 1, true);
+    state = inspect_job(job, options, true).manifest;
+    check(state.phase == Phase::ordered && state.committed == 1,
+          "composite committed cut survives a restart");
+    const auto prefix = export_committed(job, temp.path / "prefix", options);
+    check(prefix.rows < data.size(), "composite prefix export hides pending rows");
+    auto resumed = run_or_resume(input, job, spec, options, true);
+    check(resumed.manifest.phase == Phase::complete && resumed.resumed_at == 1,
+          "composite resume finishes the remaining partitions");
+    verify_composite_oracle(job, options, composite_oracle(data, spec));
+
+    const auto empty_input = temp.path / "empty-input";
+    const auto empty_job = temp.path / "empty-job";
+    write_input(empty_input, {}, pieces);
+    run_or_resume(empty_input, empty_job, spec, options);
+    auto output = export_committed(empty_job, temp.path / "empty.csv", options, true);
+    check(output.rows == 0 && output.manifest.phase == Phase::complete &&
+          output.manifest.partitions == 0, "composite zero-row job completes empty");
+    verify_composite_oracle(empty_job, options, {});
+}
+
 void strong_failure_before_job() {
     TestDirectory temp;
     const auto data = dataset(13);
@@ -388,7 +632,7 @@ void wait_child(pid_t child) {
 }
 
 void fault_child(const fs::path& input, const fs::path& job, const WindowSpec& spec,
-                 RunOptions options, Event cut, std::uint64_t ordinal, bool resume = false) {
+                 RunOptions options, Event cut, std::uint64_t ordinal, bool resume) {
     const auto child = ::fork();
     if (child == 0) {
         Hooks hooks;
@@ -542,6 +786,8 @@ int main() {
     const std::array tests{
         std::pair{"column_and_binding", &column_and_binding},
         std::pair{"all_frame_semantics", &all_frame_semantics},
+        std::pair{"composite_partition_semantics", &composite_partition_semantics},
+        std::pair{"composite_recovery_and_empty", &composite_recovery_and_empty},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
         std::pair{"checksum_and_empty", &checksum_and_empty}

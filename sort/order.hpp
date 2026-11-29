@@ -5,16 +5,26 @@
 #include "spill/catalog.hpp"
 #include "spill/vector.hpp"
 
+#include <array>
+
 namespace wk {
 
 constexpr std::uint32_t default_page_rows = 128;
 constexpr std::uint32_t max_fan_in = 32;
 constexpr std::size_t fixed_workspace_bytes = 8192;
 
+constexpr std::size_t max_partition_keys = 2;
+
 struct OrderKey {
-    Cell partition;
+    std::array<Cell, max_partition_keys> partition{};
     Cell order;
     RowOrdinal ordinal;
+
+    OrderKey() = default;
+    OrderKey(Cell first, Cell second, Cell order_key, RowOrdinal row)
+        : partition{first, second}, order(order_key), ordinal(row) {}
+
+    Cell first_partition() const noexcept { return partition[0]; }
 };
 
 class RowLess {
@@ -22,10 +32,12 @@ public:
     explicit RowLess(const BoundWindow& bound, Metrics* metrics = nullptr);
     bool operator()(const OrderKey& left, const OrderKey& right) const;
     bool order_less(Cell left, Cell right) const;
+    std::size_t partition_count() const noexcept { return partition_count_; }
 
 private:
     Direction direction_;
     NullOrder nulls_;
+    std::size_t partition_count_;
     Metrics* metrics_;
 };
 

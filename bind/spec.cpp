@@ -182,16 +182,19 @@ std::uint16_t scan_slot(BoundWindow& bound, std::uint16_t physical) {
 }
 
 Schema receipt_schema(const Schema& schema, const BoundWindow& bound) {
-    return {
-        {"partition_key", ColumnType::int64, schema[bound.partition_physical].nullable},
-        {"order_key", ColumnType::int64, schema[bound.order_physical].nullable},
-        {"row_ordinal", ColumnType::uint64, false},
-        {"partition_ordinal", ColumnType::uint64, false},
-        {"frame_begin", ColumnType::uint64, false},
-        {"frame_end", ColumnType::uint64, false},
-        {"peer_begin", ColumnType::uint64, false},
-        {"peer_end", ColumnType::uint64, false}
-    };
+    Schema result;
+    for (std::size_t index = 0; index < bound.partition_physical.size(); ++index) {
+        result.push_back({index == 0 ? "partition_key" : "partition_key_2", ColumnType::int64,
+                          schema[bound.partition_physical[index]].nullable});
+    }
+    result.push_back({"order_key", ColumnType::int64, schema[bound.order_physical].nullable});
+    result.push_back({"row_ordinal", ColumnType::uint64, false});
+    result.push_back({"partition_ordinal", ColumnType::uint64, false});
+    result.push_back({"frame_begin", ColumnType::uint64, false});
+    result.push_back({"frame_end", ColumnType::uint64, false});
+    result.push_back({"peer_begin", ColumnType::uint64, false});
+    result.push_back({"peer_end", ColumnType::uint64, false});
+    return result;
 }
 
 } // namespace
@@ -248,7 +251,13 @@ WindowSpec parse_spec(std::string_view text) {
             bad("duplicate key " + std::string(key));
         }
         if (key == "partition") {
-            spec.partition = value;
+            Tokens entries(value, ',');
+            while (auto partition = entries.next()) {
+                if (!is_identifier(*partition) || spec.partitions.size() == max_partition_columns) {
+                    bad("invalid partition column or too many partition columns");
+                }
+                spec.partitions.emplace_back(*partition);
+            }
         } else if (key == "order") {
             spec.order = value;
         } else if (key == "direction" && (value == "asc" || value == "desc")) {
@@ -280,7 +289,7 @@ WindowSpec parse_spec(std::string_view text) {
         }
     }
     if (!seen.contains("partition") || !seen.contains("order") || !seen.contains("frame") ||
-        !seen.contains("functions") || !is_identifier(spec.partition) || !is_identifier(spec.order)) {
+        !seen.contains("functions") || spec.partitions.empty() || !is_identifier(spec.order)) {
         bad("partition, order, frame and functions are required");
     }
     return spec;
@@ -310,9 +319,22 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
     BoundWindow bound{};
     bound.spec = std::move(spec);
     bound.input_schema = schema;
-    bound.partition_physical = lookup(schema, bound.spec.partition);
+    if (bound.spec.partitions.empty() ||
+        bound.spec.partitions.size() > max_partition_columns) {
+        bad("too many partition columns, or no partition column");
+    }
+    bound.partition_physical.reserve(bound.spec.partitions.size());
+    bound.partition_slot.reserve(bound.spec.partitions.size());
+    for (const auto& name : bound.spec.partitions) {
+        const auto physical = lookup(schema, name);
+        if (std::find(bound.partition_physical.begin(), bound.partition_physical.end(), physical) !=
+            bound.partition_physical.end()) {
+            bad("partition columns must be distinct: " + name);
+        }
+        bound.partition_physical.push_back(physical);
+        bound.partition_slot.push_back(scan_slot(bound, physical));
+    }
     bound.order_physical = lookup(schema, bound.spec.order);
-    bound.partition_slot = scan_slot(bound, bound.partition_physical);
     bound.order_slot = scan_slot(bound, bound.order_physical);
     bound.output_schema = receipt_schema(schema, bound);
 
@@ -346,9 +368,16 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
     }
     bound.digest = sha256(encode_bound_spec(bound));
     std::ostringstream comparator;
-    comparator << "WK.order.1:" << bound.partition_slot << ':' << bound.order_slot << ':'
-               << static_cast<unsigned>(bound.spec.direction) << ':'
-               << static_cast<unsigned>(bound.spec.nulls);
+    if (bound.composite()) {
+        comparator << "WK.order.2:" << bound.partition_slot[0] << ':' << bound.partition_slot[1]
+                   << ':' << bound.order_slot << ':'
+                   << static_cast<unsigned>(bound.spec.direction) << ':'
+                   << static_cast<unsigned>(bound.spec.nulls);
+    } else {
+        comparator << "WK.order.1:" << bound.partition_slot[0] << ':' << bound.order_slot << ':'
+                   << static_cast<unsigned>(bound.spec.direction) << ':'
+                   << static_cast<unsigned>(bound.spec.nulls);
+    }
     bound.comparator = sha256(comparator.str());
     return bound;
 }
@@ -362,7 +391,13 @@ std::string encode_bound_spec(const BoundWindow& bound) {
         out << separator << field.name << ':' << (field.nullable ? "nullable" : "required");
         separator = ",";
     }
-    out << "\npartition=" << spec.partition << "\norder=" << spec.order
+    out << "\npartition=";
+    separator = "";
+    for (const auto& name : spec.partitions) {
+        out << separator << name;
+        separator = ",";
+    }
+    out << "\norder=" << spec.order
         << "\ndirection=" << (spec.direction == Direction::ascending ? "asc" : "desc") << '\n';
     if (spec.nulls == NullOrder::first) {
         out << "nulls=first\n";

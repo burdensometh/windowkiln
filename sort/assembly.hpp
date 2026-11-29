@@ -22,7 +22,12 @@ private:
     CatalogWriter catalog_;
     std::uint64_t expected_;
     std::uint64_t next_ = 0;
-    Partition current_{0, 0, 0, {}};
+    struct CurrentPartition {
+        std::uint64_t ordinal = 0;
+        std::uint64_t first_row = 0;
+        std::uint64_t rows = 0;
+        std::array<Cell, max_partition_keys> partition{};
+    } current_;
     std::optional<OrderKey> previous_;
 };
 

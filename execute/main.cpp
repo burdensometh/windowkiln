@@ -173,13 +173,30 @@ void manifest_json(const Manifest& m) {
               << ",\"sort_comparisons\":" << m.comparisons << '}';
 }
 
-void partition_json(const Partition& partition, const std::optional<CommittedPartition>& commit) {
+void partition_json(const Partition& partition, const std::optional<CommittedPartition>& commit,
+                    bool composite) {
     std::cout << "{\"partition\":" << partition.ordinal << ",\"first_row\":" << partition.first_row
-              << ",\"rows\":" << partition.rows << ",\"key\":";
-    if (partition.key) {
-        std::cout << *partition.key;
+              << ",\"rows\":" << partition.rows;
+    if (composite) {
+        std::cout << ",\"keys\":[";
+        const auto emit = [](Cell key) {
+            if (key) {
+                std::cout << *key;
+            } else {
+                std::cout << "null";
+            }
+        };
+        emit(partition.key);
+        std::cout << ',';
+        emit(partition.key2);
+        std::cout << ']';
     } else {
-        std::cout << "null";
+        std::cout << ",\"key\":";
+        if (partition.key) {
+            std::cout << *partition.key;
+        } else {
+            std::cout << "null";
+        }
     }
     if (commit) {
         const auto name = result_path({}, commit->ordinal, commit->generation).generic_string();
@@ -250,8 +267,13 @@ void show_bind(const PreparedWindow& prepared, const RunOptions& options) {
               << "\",\"rows\":" << input.rows << ",\"batches\":" << input.batches
               << ",\"empty_batches\":" << input.empty_batches
               << ",\"input_bytes\":" << input.bytes
-              << ",\"partition_physical\":" << bound.partition_physical
-              << ",\"order_physical\":" << bound.order_physical
+              << ",\"partition_physical\":[";
+    const char* part_separator = "";
+    for (const auto physical : bound.partition_physical) {
+        std::cout << part_separator << physical;
+        part_separator = ",";
+    }
+    std::cout << "],\"order_physical\":" << bound.order_physical
               << ",\"direction\":\"" << (bound.spec.direction == Direction::ascending ? "asc" : "desc")
               << "\",\"nulls\":\"" << (bound.spec.nulls == NullOrder::first ? "first" : "last")
               << "\",\"scan_slots\":[";
@@ -284,16 +306,13 @@ void execute(std::string_view action, const Options& options) {
     const fs::path job(required(options, "--job"));
     if (action == "inspect") {
         const bool verify = options.contains("--verify");
-        PartitionVisitor visitor;
+        const bool list_partitions = options.contains("--partitions");
         PageVisitor pages;
-        if (options.contains("--partitions")) {
-            visitor = partition_json;
-        }
         if (options.contains("--pages")) {
             pages = page_json;
         }
         if (options.contains("--run")) {
-            if (visitor || verify) {
+            if (list_partitions || verify) {
                 usage("--run has its own verification and can be combined with --pages");
             }
             auto report = inspect_run(job, required(options, "--run"), plan, pages);
@@ -303,6 +322,17 @@ void execute(std::string_view action, const Options& options) {
             audit_json(report.pages);
             std::cout << ",\"metrics\":" << metrics_json(report.metrics) << "}\n";
             return;
+        }
+        PartitionVisitor visitor;
+        if (list_partitions) {
+            // The partition key width is encoded in the job's bound specification, so a
+            // first inspection decodes it before the listing visitor is constructed.
+            const auto identity = inspect_job(job, plan, false);
+            const bool composite = identity.window.composite();
+            visitor = [composite](const Partition& partition,
+                                  const std::optional<CommittedPartition>& commit) {
+                partition_json(partition, commit, composite);
+            };
         }
         auto report = inspect_job(job, plan, verify, visitor, pages);
         std::cout << "{\"job\":";

@@ -35,13 +35,17 @@ struct FunctionSpec {
 };
 
 struct WindowSpec {
-    std::string partition;
+    std::vector<std::string> partitions;
     std::string order;
     Direction direction = Direction::ascending;
     NullOrder nulls = NullOrder::last;
     FrameSpec frame{FrameUnit::rows, {BoundKind::unbounded_preceding}, {BoundKind::current}};
     std::vector<std::string> project;
     std::vector<FunctionSpec> functions;
+
+    // The leading partition column. Single-key jobs expose only this one.
+    const std::string& partition() const { return partitions.front(); }
+    std::size_t partition_count() const noexcept { return partitions.size(); }
 };
 
 struct BoundCall {
@@ -54,19 +58,38 @@ struct BoundWindow {
     WindowSpec spec;
     Schema input_schema;
     Schema output_schema;
-    std::uint16_t partition_physical;
+    std::vector<std::uint16_t> partition_physical;
     std::uint16_t order_physical;
-    std::uint16_t partition_slot;
+    std::vector<std::uint16_t> partition_slot;
     std::uint16_t order_slot;
     std::vector<std::uint16_t> scan_slots;
     std::vector<std::uint16_t> project_slots;
     std::vector<BoundCall> calls;
     Digest digest{};
     Digest comparator{};
+
+    std::uint16_t partition_physical_at(std::size_t index) const { return partition_physical.at(index); }
+    std::uint16_t partition_slot_at(std::size_t index) const { return partition_slot.at(index); }
+    std::size_t partition_count() const noexcept { return partition_slot.size(); }
+    bool composite() const noexcept { return partition_count() > 1; }
+
+    // Receipt column positions in the bound output schema.
+    std::size_t partition_receipt(std::size_t index) const noexcept { return index; }
+    std::size_t order_receipt() const noexcept { return partition_count(); }
+    std::size_t ordinal_receipt() const noexcept { return partition_count() + 1; }
+    std::size_t partition_ordinal_receipt() const noexcept { return partition_count() + 2; }
+    std::size_t frame_begin_receipt() const noexcept { return partition_count() + 3; }
+    std::size_t frame_end_receipt() const noexcept { return partition_count() + 4; }
+    std::size_t peer_begin_receipt() const noexcept { return partition_count() + 5; }
+    std::size_t peer_end_receipt() const noexcept { return partition_count() + 6; }
+    std::size_t receipt_columns() const noexcept { return partition_count() + 7; }
+    std::size_t first_projection_receipt() const noexcept { return receipt_columns(); }
 };
 
 constexpr std::size_t max_calls = 64;
+constexpr std::size_t max_partition_columns = 2;
 constexpr std::size_t max_spec_bytes = 32768;
+// Single-key jobs keep the historical eight-column receipt layout byte for byte.
 constexpr std::size_t output_receipt_columns = 8;
 
 WindowSpec parse_spec(std::string_view text);
