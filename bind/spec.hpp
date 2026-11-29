@@ -63,6 +63,11 @@ struct BoundWindow {
     std::vector<BoundCall> calls;
     Digest digest{};
     Digest comparator{};
+    // Nonzero when the job was created with a per-batch row selection. The
+    // digest covers the selected physical ordinals and is folded into the
+    // canonical bound text and digest so that a different selection yields a
+    // different job identity.
+    Digest selection{};
 };
 
 constexpr std::size_t max_calls = 64;
@@ -72,6 +77,8 @@ constexpr std::size_t output_receipt_columns = 8;
 WindowSpec parse_spec(std::string_view text);
 WindowSpec read_spec(const std::filesystem::path& path);
 BoundWindow bind_window(const Schema& schema, WindowSpec spec);
+// Records the selection digest in the bound identity and recomputes digest.
+void stamp_selection(BoundWindow& bound, const Digest& selection);
 std::string encode_bound_spec(const BoundWindow& bound);
 BoundWindow decode_bound_spec(std::string_view text);
 std::string_view type_name(ColumnType type);

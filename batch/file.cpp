@@ -187,18 +187,114 @@ ColumnBatch BatchReader::project(const BatchDescriptor& batch, std::uint32_t beg
     return projected;
 }
 
-InputDescription BatchReader::describe(const BatchVisitor& visitor) {
+ColumnBatch BatchReader::project_rows(const BatchDescriptor& batch,
+                                      std::span<const std::uint32_t> positions,
+                                      std::span<const std::uint16_t> slots,
+                                      std::pmr::memory_resource* memory) {
+    const auto rows = positions.size();
+    ColumnBatch projected(slots.size(), rows, batch.first, memory);
+    if (rows == 0) {
+        return projected;
+    }
+    std::pmr::vector<RowOrdinal> ordinals(rows, memory);
+    for (std::size_t row = 0; row < rows; ++row) {
+        if (positions[row] >= batch.rows ||
+            (row != 0 && positions[row] <= positions[row - 1])) {
+            throw std::out_of_range("batch selection positions must be increasing and in range");
+        }
+        ordinals[row] = checked_add(batch.first, positions[row]);
+    }
+    projected.set_ordinals(std::move(ordinals));
+
+    // Materialise only the selected cells. Reading one cell at a time keeps the
+    // scan's working set bounded by the projected chunk rather than the gap
+    // between the first and last selected physical position.
+    std::array<Byte, 1> validity{};
+    std::array<Byte, sizeof(std::int64_t)> value{};
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+        const auto slot = slots[index];
+        if (slot >= schema_.size()) {
+            throw std::out_of_range("batch projection slot");
+        }
+        const auto base = checked_add(batch.payload_offset, checked_mul(slot, column_bytes(batch.rows)));
+        const auto value_base = checked_add(base, bitmap_bytes(batch.rows));
+        auto& column = projected.column(index);
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto position = positions[row];
+            file_.read_exact(base + position / 8, validity);
+            const bool present = (std::to_integer<unsigned>(validity[0]) &
+                                  (1u << (position % 8))) != 0;
+            if (!present) {
+                if (!schema_[slot].nullable) {
+                    throw FormatError("WKCB1 NULL in non-nullable column " + schema_[slot].name);
+                }
+                continue;
+            }
+            file_.read_exact(value_base + std::uint64_t(position) * sizeof(std::int64_t), value);
+            column.put(row, load_le<std::int64_t>(value, 0));
+        }
+    }
+    return projected;
+}
+
+InputDescription BatchReader::describe(const BatchVisitor& visitor,
+                                       const SelectionProvider& selection) {
     if (batch_number_ != 0) {
         throw std::logic_error("describe requires the beginning of the input");
     }
-    InputDescription result{schema_, {}, file_bytes_, declared_batches_, declared_rows_, 0};
+    InputDescription result{schema_, {}, file_bytes_, declared_batches_, declared_rows_, 0, 0, {}};
+    // The digest is over the selected absolute physical ordinals, which are
+    // strictly increasing across the whole file because batches partition the
+    // physical range. This makes the identity depend on the selected rows and
+    // not on how a provider happens to spell "select every row".
+    Sha256 selection_hash;
+    std::array<Byte, 8> encoded{};
+    std::optional<RowOrdinal> last_ordinal;
+    const bool selected = static_cast<bool>(selection);
     while (auto batch = next()) {
         result.empty_batches += batch->rows == 0;
         if (visitor) {
             visitor(*batch);
         }
+        if (!selected) {
+            result.selected_rows = checked_add(result.selected_rows, batch->rows);
+            continue;
+        }
+        auto positions = selection(*batch);
+        std::optional<std::uint32_t> previous;
+        const auto append = [&](std::uint32_t position) {
+            if (position >= batch->rows || (previous && position <= *previous)) {
+                throw std::invalid_argument("selection positions must be increasing and in range");
+            }
+            previous = position;
+            const auto ordinal = checked_add(batch->first, position);
+            if (last_ordinal && ordinal <= *last_ordinal) {
+                throw std::invalid_argument("selection produced a non-increasing physical ordinal");
+            }
+            last_ordinal = ordinal;
+            put_le(encoded, 0, ordinal);
+            selection_hash.append(encoded);
+            result.selected_rows = checked_add(result.selected_rows, 1);
+        };
+        if (!positions) {
+            // Selecting a whole batch is identical to selecting every physical
+            // position, so the identity does not depend on which spelling a
+            // provider chooses.
+            for (std::uint32_t row = 0; row < batch->rows; ++row) {
+                append(row);
+            }
+            continue;
+        }
+        // Validate the range here so a nondeterministic provider is detected
+        // well before ordering starts.
+        for (const auto position : *positions) {
+            append(position);
+        }
     }
     result.digest = hash_file(file_);
+    if (selected) {
+        result.selection_digest = selection_hash.finish();
+    }
     return result;
 }
 

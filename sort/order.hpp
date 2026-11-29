@@ -82,8 +82,9 @@ RunDescriptor merge_runs(const fs::path& directory, std::span<const RunDescripto
 
 OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_directory,
                                    const BoundWindow& bound, const JobIdentity& identity,
-                                   const SortPlan& plan, std::uint64_t expected_rows, Budget& budget,
-                                   Metrics& metrics, const Hooks* hooks);
+                                   const SortPlan& plan, std::uint64_t expected_selected_rows,
+                                   std::uint64_t input_rows, Budget& budget, Metrics& metrics,
+                                   const Hooks* hooks, SelectionProvider selection = {});
 
 class OrderedReader {
 public:
@@ -93,7 +94,8 @@ public:
     OrderKey key(std::uint64_t row);
     Cell cell(std::uint64_t row, std::size_t slot);
     void visit_windows(std::uint64_t begin, std::uint64_t end, const OrderWindowVisitor& visitor);
-    void verify(CatalogReader& catalog, std::uint64_t rows);
+    void verify(CatalogReader& catalog, std::uint64_t expected_rows,
+                std::uint64_t input_rows);
     const PageReader& reader() const noexcept { return rows_.reader(); }
     std::uint64_t rows() const noexcept { return rows_.descriptor().rows; }
 

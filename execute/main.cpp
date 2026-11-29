@@ -12,15 +12,17 @@ using Options = std::unordered_map<std::string_view, std::string_view>;
 
 constexpr std::string_view help = R"(WindowKiln v1
 
-  wk bind    --input FILE --spec FILE [--memory-bytes N] [--page-rows N] [--fan-in N] [--batches]
-  wk run     --input FILE --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
-  wk resume  --input FILE --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
+  wk bind    --input FILE --spec FILE [--select FILE] [--memory-bytes N] [--page-rows N] [--fan-in N] [--batches]
+  wk run     --input FILE --spec FILE --job DIR [plan options] [--select FILE] [--stop-after EVENT[:N]]
+  wk resume  --input FILE --spec FILE --job DIR [plan options] [--select FILE] [--stop-after EVENT[:N]]
   wk inspect --job DIR [--verify] [--partitions] [--pages] [--memory-bytes N]
   wk inspect --job DIR --run FILE [--pages] [--memory-bytes N]
   wk export  --job DIR --output FILE [--require-complete] [--memory-bytes N]
 
 Events are initial-run, order-files, output, prefix, and manifest. N is the zero-based
 run or partition ordinal (the merge round for order-files). A stop exits 86.
+The select file holds one line per batch: BATCH:POS[,POS...]. A line with an empty
+list selects no rows; a batch without a line selects every row.
 Inspect emits one JSON line per requested partition or page before its summary.
 )";
 
@@ -45,7 +47,8 @@ bool allowed(std::string_view action, std::string_view option) {
         return option == "--output" || option == "--require-complete";
     }
     return option == "--input" || option == "--spec" || option == "--page-rows" ||
-           option == "--fan-in" || (action != "bind" && option == "--stop-after") ||
+           option == "--fan-in" || option == "--select" ||
+           (action != "bind" && option == "--stop-after") ||
            (action == "bind" && option == "--batches");
 }
 
@@ -153,6 +156,7 @@ void schema_json(const Schema& schema) {
 void manifest_json(const Manifest& m) {
     std::cout << "{\"phase\":\"" << phase_name(m.phase) << "\",\"generation\":" << m.generation
               << ",\"page_rows\":" << m.page_rows << ",\"input_rows\":" << m.input_rows
+              << ",\"selected_rows\":" << m.selected_rows
               << ",\"input_bytes\":" << m.input_bytes << ",\"partitions\":" << m.partitions
               << ",\"committed\":" << m.committed << ",\"committed_rows\":" << m.committed_rows
               << ",\"next_partition\":";
@@ -247,10 +251,17 @@ void show_bind(const PreparedWindow& prepared, const RunOptions& options) {
     std::cout << "{\"input_sha256\":\"" << hex(input.digest)
               << "\",\"spec_sha256\":\"" << hex(bound.digest)
               << "\",\"comparator_sha256\":\"" << hex(bound.comparator)
-              << "\",\"rows\":" << input.rows << ",\"batches\":" << input.batches
+              << "\",\"rows\":" << input.rows << ",\"selected_rows\":" << input.selected_rows
+              << ",\"batches\":" << input.batches
               << ",\"empty_batches\":" << input.empty_batches
               << ",\"input_bytes\":" << input.bytes
-              << ",\"partition_physical\":" << bound.partition_physical
+              << ",\"selection_sha256\":";
+    if (bound.selection != Digest{}) {
+        std::cout << '"' << hex(bound.selection) << '"';
+    } else {
+        std::cout << "null";
+    }
+    std::cout << ",\"partition_physical\":" << bound.partition_physical
               << ",\"order_physical\":" << bound.order_physical
               << ",\"direction\":\"" << (bound.spec.direction == Direction::ascending ? "asc" : "desc")
               << "\",\"nulls\":\"" << (bound.spec.nulls == NullOrder::first ? "first" : "last")
@@ -269,15 +280,103 @@ void show_bind(const PreparedWindow& prepared, const RunOptions& options) {
     std::cout << "}\n";
 }
 
+SelectionProvider selection_from(const Options& options) {
+    if (!options.contains("--select")) {
+        return {};
+    }
+    const fs::path path(required(options, "--select"));
+    File file(path, File::Mode::read);
+    const auto size = file.size();
+    std::string text(as_size(size), '\0');
+    file.read_exact(0, std::as_writable_bytes(std::span(text)));
+    std::unordered_map<std::uint64_t, SelectionPositions> table;
+    std::size_t line_start = 0;
+    while (line_start <= text.size()) {
+        auto line_end = text.find('\n', line_start);
+        if (line_end == std::string::npos) {
+            line_end = text.size();
+        }
+        auto line = std::string_view(text).substr(line_start, line_end - line_start);
+        line_start = line_end + 1;
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        const auto hash = line.find('#');
+        if (hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+        const auto colon = line.find(':');
+        if (line.find_first_not_of(" \t") == std::string_view::npos) {
+            continue;
+        }
+        if (colon == std::string_view::npos) {
+            usage("selection line needs BATCH:POS[,POS...]");
+        }
+        auto trim = [](std::string_view value) {
+            const auto first = value.find_first_not_of(" \t");
+            if (first == std::string_view::npos) {
+                return std::string_view{};
+            }
+            const auto last = value.find_last_not_of(" \t");
+            return value.substr(first, last - first + 1);
+        };
+        const auto batch_text = trim(line.substr(0, colon));
+        const auto list_text = trim(line.substr(colon + 1));
+        std::uint64_t batch = 0;
+        const auto parsed = std::from_chars(batch_text.data(), batch_text.data() + batch_text.size(),
+                                            batch);
+        if (batch_text.empty() || parsed.ec != std::errc{} ||
+            parsed.ptr != batch_text.data() + batch_text.size()) {
+            usage("invalid batch ordinal in selection file");
+        }
+        SelectionPositions positions;
+        std::size_t at = 0;
+        while (at < list_text.size()) {
+            auto comma = list_text.find(',', at);
+            if (comma == std::string_view::npos) {
+                comma = list_text.size();
+            }
+            const auto token = trim(list_text.substr(at, comma - at));
+            at = comma + 1;
+            if (token.empty()) {
+                continue;
+            }
+            std::uint32_t position = 0;
+            const auto number = std::from_chars(token.data(), token.data() + token.size(), position);
+            if (number.ec != std::errc{} || number.ptr != token.data() + token.size()) {
+                usage("invalid row position in selection file");
+            }
+            if (!positions.empty() && position <= positions.back()) {
+                usage("selection positions must be strictly increasing");
+            }
+            positions.push_back(position);
+        }
+        if (!table.emplace(batch, std::move(positions)).second) {
+            usage("duplicate batch ordinal in selection file");
+        }
+    }
+    auto provider = [table = std::move(table)](const BatchDescriptor& batch)
+        -> std::optional<SelectionPositions> {
+        const auto found = table.find(batch.number);
+        if (found == table.end()) {
+            return std::nullopt;
+        }
+        return found->second;
+    };
+    return provider;
+}
+
 void execute(std::string_view action, const Options& options) {
     auto plan = plan_options(options);
+    auto selection = selection_from(options);
     if (action == "bind") {
         BatchVisitor visitor;
         if (options.contains("--batches")) {
             visitor = batch_json;
         }
         show_bind(prepare_window(required(options, "--input"),
-                                 read_spec(required(options, "--spec")), nullptr, nullptr, visitor),
+                                 read_spec(required(options, "--spec")), nullptr, nullptr, visitor,
+                                 selection),
                   plan);
         return;
     }
@@ -331,6 +430,7 @@ void execute(std::string_view action, const Options& options) {
         hooks = stop_hook(required(options, "--stop-after"));
         plan.hooks = &hooks;
     }
+    plan.selection = std::move(selection);
     auto report = run_or_resume(required(options, "--input"), job, read_spec(required(options, "--spec")),
                                 plan, action == "resume");
     std::cout << "{\"job\":";

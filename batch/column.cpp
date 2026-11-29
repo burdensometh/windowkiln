@@ -102,7 +102,7 @@ ColumnSlice ColumnVector::view() const {
 
 ColumnBatch::ColumnBatch(std::size_t columns, std::size_t rows, RowOrdinal first,
                          std::pmr::memory_resource* memory)
-    : data_(memory), rows_(rows), first_(first) {
+    : data_(memory), ordinals_(memory), rows_(rows), first_(first) {
     if (rows > std::numeric_limits<RowOrdinal>::max() - first) {
         throw std::overflow_error("row ordinal overflow");
     }
@@ -111,6 +111,13 @@ ColumnBatch::ColumnBatch(std::size_t columns, std::size_t rows, RowOrdinal first
         data_.emplace_back(memory);
         data_.back().resize(rows);
     }
+}
+
+void ColumnBatch::set_ordinals(std::pmr::vector<RowOrdinal> ordinals) {
+    if (ordinals.size() != rows_) {
+        throw std::invalid_argument("explicit ordinals must cover every projected row");
+    }
+    ordinals_ = std::move(ordinals);
 }
 
 ColumnVector& ColumnBatch::column(std::size_t column) {
@@ -124,6 +131,9 @@ const ColumnVector& ColumnBatch::column(std::size_t column) const {
 RowOrdinal ColumnBatch::ordinal(std::size_t row) const {
     if (row >= rows_) {
         throw std::out_of_range("batch row ordinal");
+    }
+    if (!ordinals_.empty()) {
+        return ordinals_[row];
     }
     return first_ + row;
 }

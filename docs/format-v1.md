@@ -25,7 +25,9 @@ The complete WKCB1 byte stream determines the input SHA-256. Physically differen
 
 ## WKB1 normalized specification
 
-`bound.wkb` is LF-delimited ASCII. The first line is `WKB1`. The next line is `schema=` with comma-separated `name:nullable` or `name:required` fields in physical order. The remaining lines use the public configuration grammar. Canonical encoding emits partition, order, direction, NULL policy only when FIRST, frame, project, and functions in that order. Zero offsets become current and numeric values have canonical decimal spelling. The spec SHA-256 covers the canonical encoding.
+`bound.wkb` is LF-delimited ASCII. The first line is `WKB1`. The next line is `schema=` with comma-separated `name:nullable` or `name:required` fields in physical order. The remaining lines use the public configuration grammar. Canonical encoding emits partition, order, direction, NULL policy only when FIRST, an optional `selection=` line when the job selects rows, frame, project, and functions in that order. Zero offsets become current and numeric values have canonical decimal spelling. The spec SHA-256 covers the canonical encoding.
+
+The optional `selection=` line holds the lowercase hex of the SHA-256 over the selected absolute physical row ordinals in increasing order, each as a little-endian u64. It is present only for jobs created with a per-batch selection; its bytes are folded into the spec digest so different selections of the same file have different identities. A reader that does not understand selection rejects no extra key because `decode_bound_spec` removes the line before applying the public grammar.
 
 The comparator SHA-256 covers the ASCII string `WK.order.1:<partition_slot>:<order_slot>:<direction>:<nulls>`. Slots are zero-based positions in the deduplicated scan projection. Direction is 0 for ascending and 1 for descending. NULL placement is 0 for FIRST and 1 for LAST. The scan projection gathers the partition and order columns first, then projection columns, then value-taking function inputs. Each first occurrence takes the next position.
 
@@ -63,10 +65,12 @@ The 320-byte `manifest.wkm` records the following fields.
 | 216, 224, 232 | 8 each | Generation, input rows, input bytes |
 | 240, 248, 256 | 8 each | Partition count, committed partitions, committed rows |
 | 264, 272, 280, 288 | 8 each | Initial runs, merge rounds, merged runs, sort comparisons |
-| 296 | 8 | Reserved |
+| 296 | 8 | Physically excluded rows (input rows minus selected rows; zero without a selection) |
 | 304 | 8 | Resident-sorted row count |
 | 312 | 4 | Reserved |
 | 316 | 4 | Manifest CRC |
+
+The selected row count is `input rows − excluded rows`. The ordered file, catalog, partition count and committed rows all describe the selected subset, while `row_ordinal` values remain positions in the full physical input. A frozen v1 job has zero excluded rows, so this slot is zero and its bytes are unchanged.
 
 `prefix.wkj` holds fixed 80-byte commit records. Each has four u64 values at offsets 0–24 for partition ordinal, global first row, row count and commit generation. A segment SHA-256 follows at 32. Bytes 64–75 are reserved and the CRC is at 76. The corresponding file is `segments/part-<ordinal>-g<generation>.wkout`. For record `i`, generation is `i + 2`. The prefix digest starts at 32 zero bytes and extends with `SHA256(previous_digest || encoded_record)`. The reader uses only the record count published in the manifest.
 

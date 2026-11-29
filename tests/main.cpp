@@ -7,6 +7,7 @@
 #include <random>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace {
 using namespace wk;
@@ -179,7 +180,14 @@ int compare_bound(const InputRow& current, const InputRow& candidate, std::size_
 
 using Expected = std::array<std::optional<Wide>, 18>;
 
-std::vector<Expected> oracle(const std::vector<InputRow>& data, const WindowSpec& spec) {
+// When `ordinals` is supplied it maps each row of `data` to its original
+// physical row ordinal; otherwise rows are assumed to be the full input in
+// order and the ordinal is the row's position.
+std::vector<Expected> oracle(const std::vector<InputRow>& data, const WindowSpec& spec,
+                             const std::vector<RowOrdinal>* ordinals = nullptr) {
+    auto original = [&](std::size_t row) -> RowOrdinal {
+        return ordinals ? (*ordinals)[row] : static_cast<RowOrdinal>(row);
+    };
     std::vector<std::size_t> order(data.size());
     for (std::size_t index = 0; index < order.size(); ++index) {
         order[index] = index;
@@ -237,9 +245,10 @@ std::vector<Expected> oracle(const std::vector<InputRow>& data, const WindowSpec
                     }
                 }
             }
-            output.push_back({current.p, current.k, order[at], partition, lo, hi, peer_before,
-                              peer_before + equal, current.b, current.a, peer_before + 1, physical,
-                              present_a ? std::optional<Wide>(total_a) : std::nullopt, present_a,
+            output.push_back({current.p, current.k, original(order[at]), partition, lo, hi,
+                              peer_before, peer_before + equal, current.b, current.a,
+                              peer_before + 1, physical, present_a ? std::optional<Wide>(total_a)
+                                                                    : std::nullopt, present_a,
                               row + 1, groups_before + 1,
                               present_b ? std::optional<Wide>(total_b) : std::nullopt, present_b});
         }
@@ -490,6 +499,188 @@ void flip_byte(const fs::path& path, std::uint64_t offset) {
     file.sync();
 }
 
+void selection_vectors() {
+    TestDirectory temp;
+    const auto data = dataset(281);
+    constexpr std::size_t pieces[] = {13, 0, 41, 7, 0, 29};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+
+    // Read the physical batch layout so the selection can target real batches,
+    // including empty ones.
+    std::vector<BatchDescriptor> batches;
+    {
+        BatchReader reader(input);
+        while (auto batch = reader.next()) {
+            batches.push_back(*batch);
+        }
+    }
+    check(batches.size() >= 8, "selection fixture needs several batches");
+
+    // Build a selection: batch 0 takes nothing, another non-empty batch is an
+    // explicit empty selection, and the even-indexed remaining batches take
+    // alternating rows. Odd batches are omitted and so select every row.
+    std::unordered_map<std::uint64_t, SelectionPositions> table;
+    table.emplace(0, SelectionPositions{});
+    for (std::size_t b = 0; b < batches.size(); ++b) {
+        const auto& batch = batches[b];
+        if (batch.rows == 0) {
+            continue;  // no entry -> select all (none physical)
+        }
+        if (b == 1) {
+            table.emplace(batch.number, SelectionPositions{});  // explicit empty
+        } else if (b % 2 == 0) {
+            SelectionPositions rows;
+            for (std::uint32_t row = 0; row < batch.rows; row += 2) {
+                rows.push_back(row);
+            }
+            table.emplace(batch.number, std::move(rows));
+        }
+        // odd batches omitted -> select every row
+    }
+    auto provider = [table](const BatchDescriptor& batch) -> std::optional<SelectionPositions> {
+        const auto found = table.find(batch.number);
+        if (found == table.end()) {
+            return std::nullopt;
+        }
+        return found->second;
+    };
+
+    // Expected selected rows and their physical ordinals, computed directly.
+    std::vector<InputRow> selected;
+    std::vector<RowOrdinal> selected_ordinals;
+    for (const auto& batch : batches) {
+        const auto found = table.find(batch.number);
+        std::optional<SelectionPositions> chosen;
+        if (found != table.end()) {
+            chosen = found->second;
+        }
+        if (chosen) {
+            for (std::uint32_t row = 0; row < batch.rows; ++row) {
+                const bool want = std::find(chosen->begin(), chosen->end(), row) != chosen->end();
+                if (want) {
+                    selected.push_back(data[batch.first + row]);
+                    selected_ordinals.push_back(batch.first + row);
+                }
+            }
+        } else {
+            for (std::uint32_t row = 0; row < batch.rows; ++row) {
+                selected.push_back(data[batch.first + row]);
+                selected_ordinals.push_back(batch.first + row);
+            }
+        }
+    }
+    const auto expected = oracle(selected, window(), &selected_ordinals);
+
+    auto options = plan(11, window(), false);
+    options.selection = provider;
+    const auto job = temp.path / "selected";
+    auto report = run_or_resume(input, job, window(), options);
+    check(report.manifest.input_rows == data.size() &&
+          report.manifest.selected_rows == selected.size() &&
+          report.manifest.committed_rows == selected.size(),
+          "manifest physical and selected row counts");
+    verify_oracle(job, options, expected);
+
+    // Output row ordinals must be exactly the selected physical ordinals, each
+    // appearing once. The oracle already checks them in window order; here we
+    // confirm the multiset so nothing is dropped or duplicated.
+    std::vector<RowOrdinal> seen;
+    (void)visit_committed(job, options, [&](const ResultBatchView& batch) {
+        auto ids = batch.column<std::uint64_t>(2);
+        for (std::size_t row = 0; row < batch.rows(); ++row) {
+            seen.push_back(ids.value(row).value());
+        }
+    });
+    auto sorted_seen = seen;
+    auto sorted_expected = selected_ordinals;
+    std::sort(sorted_seen.begin(), sorted_seen.end());
+    std::sort(sorted_expected.begin(), sorted_expected.end());
+    check(sorted_seen == sorted_expected, "result row ordinals are original physical ordinals");
+
+    // A different selection of the same file must not resume against the
+    // published prefix, even when it selects the same number of rows.
+    // Choose a non-empty batch and swap one included position for another so
+    // the selected count is unchanged but the selected ordinals differ.
+    std::uint64_t target_batch = 0;
+    std::uint32_t target_rows = 0;
+    for (std::size_t b = 0; b < batches.size(); ++b) {
+        if (batches[b].rows >= 2 && table.find(batches[b].number) == table.end()) {
+            target_batch = batches[b].number;
+            target_rows = batches[b].rows;
+            break;
+        }
+    }
+    check(target_rows >= 2, "selection fixture needs a full batch to perturb");
+    std::unordered_map<std::uint64_t, SelectionPositions> changed = table;
+    // Select all but the last row of the target batch: a genuinely different
+    // set from the implicit "select every row" it had before.
+    SelectionPositions swapped;
+    for (std::uint32_t row = 0; row + 1 < target_rows; ++row) {
+        swapped.push_back(row);
+    }
+    changed[target_batch] = std::move(swapped);
+    auto other_provider = [changed](const BatchDescriptor& batch)
+        -> std::optional<SelectionPositions> {
+        const auto found = changed.find(batch.number);
+        if (found == changed.end()) {
+            return std::nullopt;
+        }
+        return found->second;
+    };
+    auto alt = plan(11, window(), false);
+    alt.selection = other_provider;
+    rejects<FormatError>([&] { run_or_resume(input, job, window(), alt, true); },
+                         "differs from the job");
+
+    // Resuming with the original selection reproduces the same complete result.
+    auto resumed = run_or_resume(input, job, window(), options, true);
+    check(resumed.manifest.phase == Phase::complete, "selection resume stays complete");
+    verify_oracle(job, options, expected);
+
+    // The same input run with no selection keeps every physical row and uses a
+    // different identity, so it cannot reuse the selected job's order files.
+    auto plain_job = temp.path / "plain";
+    auto plain = run_or_resume(input, plain_job, window(), plan(11, window(), false));
+    check(plain.manifest.input_rows == data.size() && plain.manifest.selected_rows == data.size(),
+          "omitted selection keeps all physical rows");
+    const auto plain_export = export_committed(plain_job, temp.path / "plain.csv", plan(11, window(), false), true);
+    check(plain_export.rows == data.size(), "omitted selection exports every physical row");
+    rejects<FormatError>([&] { run_or_resume(input, job, window(), plan(11, window(), false), true); },
+                         "differs from the job");
+
+    // Selecting every row explicitly must match selecting every row implicitly
+    // (a missing batch entry), so the identity is spelling-independent.
+    auto explicit_all = [](const BatchDescriptor& batch) -> std::optional<SelectionPositions> {
+        SelectionPositions rows;
+        for (std::uint32_t row = 0; row < batch.rows; ++row) {
+            rows.push_back(row);
+        }
+        return rows;
+    };
+    auto implicit_all = [](const BatchDescriptor&) -> std::optional<SelectionPositions> {
+        return std::nullopt;
+    };
+    const auto all1 = prepare_window(input, window(), nullptr, nullptr, {}, explicit_all);
+    const auto all2 = prepare_window(input, window(), nullptr, nullptr, {}, implicit_all);
+    check(all1.identity.spec == all2.identity.spec && all1.input.selected_rows == data.size(),
+          "explicit and implicit full selections share an identity");
+
+    // An all-empty selection yields zero rows but still a complete empty job.
+    auto empty_provider = [](const BatchDescriptor& batch) -> std::optional<SelectionPositions> {
+        (void)batch;
+        return SelectionPositions{};
+    };
+    auto empty_options = plan(11, window(), false);
+    empty_options.selection = empty_provider;
+    const auto empty_job = temp.path / "empty-selection";
+    auto empty = run_or_resume(input, empty_job, window(), empty_options);
+    check(empty.manifest.selected_rows == 0 && empty.manifest.input_rows == data.size() &&
+          empty.manifest.phase == Phase::complete && empty.manifest.partitions == 0,
+          "empty selection publishes a complete zero-row job");
+    verify_oracle(empty_job, empty_options, {});
+}
+
 void checksum_and_empty() {
     TestDirectory temp;
     const auto data = dataset(809);
@@ -544,6 +735,7 @@ int main() {
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
+        std::pair{"selection_vectors", &selection_vectors},
         std::pair{"checksum_and_empty", &checksum_and_empty}
     };
     unsigned fail = 0;

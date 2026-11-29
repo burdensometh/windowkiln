@@ -79,8 +79,15 @@ public:
     std::size_t rows() const noexcept { return rows_; }
     std::size_t columns() const noexcept { return data_.size(); }
 
+    // A selection can leave physical gaps, so projected rows need not form a
+    // contiguous ordinal range. Explicit ordinals take precedence over the
+    // dense first + row mapping when present.
+    bool has_explicit_ordinals() const noexcept { return !ordinals_.empty(); }
+    void set_ordinals(std::pmr::vector<RowOrdinal> ordinals);
+
 private:
     std::pmr::vector<ColumnVector> data_;
+    std::pmr::vector<RowOrdinal> ordinals_;
     std::size_t rows_;
     RowOrdinal first_;
 };

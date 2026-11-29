@@ -44,8 +44,8 @@ struct OpenOrder {
           rows(ordered_path(job), bound, manifest.identity, manifest.page_rows, memory, metrics, hooks) {}
 
     void verify(const Manifest& manifest) {
-        catalog.verify(manifest.partitions, manifest.input_rows);
-        rows.verify(catalog, manifest.input_rows);
+        catalog.verify(manifest.partitions, manifest.selected_rows);
+        rows.verify(catalog, manifest.selected_rows, manifest.input_rows);
         if (catalog.reader().digest() != manifest.catalog_digest) {
             throw FormatError("WKO1 ordered partition catalog SHA-256 mismatch");
         }
@@ -78,7 +78,9 @@ SortPlan stored_plan(const BoundWindow& bound, const Manifest& manifest,
 
 void require_input(const Manifest& manifest, const PreparedWindow& prepared) {
     if (manifest.identity.input != prepared.identity.input ||
-        manifest.input_rows != prepared.input.rows || manifest.input_bytes != prepared.input.bytes) {
+        manifest.input_rows != prepared.input.rows ||
+        manifest.input_bytes != prepared.input.bytes ||
+        manifest.selected_rows != prepared.input.selected_rows) {
         throw FormatError("resume input content identity differs from the job");
     }
     if (manifest.identity.spec != prepared.identity.spec ||
@@ -180,10 +182,14 @@ fs::path csv_stage(const fs::path& target) {
 } // namespace
 
 PreparedWindow prepare_window(const fs::path& input, WindowSpec spec, const Hooks* hooks,
-                              Metrics* metrics, const BatchVisitor& visitor) {
+                              Metrics* metrics, const BatchVisitor& visitor,
+                              const SelectionProvider& selection) {
     BatchReader reader(input, hooks, metrics);
     auto bound = bind_window(reader.schema(), std::move(spec));
-    auto description = reader.describe(visitor);
+    auto description = reader.describe(visitor, selection);
+    if (selection) {
+        stamp_selection(bound, description.selection_digest);
+    }
     const JobIdentity identity{description.digest, bound.digest, bound.comparator};
     return {std::move(description), std::move(bound), identity};
 }
@@ -191,7 +197,8 @@ PreparedWindow prepare_window(const fs::path& input, WindowSpec spec, const Hook
 RunReport run_or_resume(const fs::path& input, const fs::path& job, WindowSpec spec,
                         const RunOptions& options, bool resume) {
     RunReport report{};
-    auto prepared = prepare_window(input, std::move(spec), options.hooks, &report.metrics);
+    auto prepared = prepare_window(input, std::move(spec), options.hooks, &report.metrics, {},
+                                   options.selection);
     const auto& bound = prepared.window;
     if (!resume) {
         report.plan = plan_sort(bound, options.page_rows.value_or(default_page_rows),
@@ -221,12 +228,15 @@ RunReport run_or_resume(const fs::path& input, const fs::path& job, WindowSpec s
         discard_unpublished(job, manifest, metrics);
     } else {
         manifest = create_job(job, bound, prepared.identity, prepared.input.bytes,
-                              prepared.input.rows, report.plan.page_rows, metrics);
+                              prepared.input.rows, prepared.input.selected_rows,
+                              report.plan.page_rows, metrics);
     }
 
     if (manifest.phase == Phase::preparing) {
         const auto files = order_partition_stream(input, job, bound, manifest.identity, report.plan,
-                                                  manifest.input_rows, memory, metrics, options.hooks);
+                                                  manifest.selected_rows, manifest.input_rows,
+                                                  memory, metrics, options.hooks,
+                                                  options.selection);
         // Detect an input replacement between the prepare and order passes before publication.
         File final_input(input, File::Mode::read, options.hooks, &metrics);
         if (hash_file(final_input) != manifest.identity.input) {

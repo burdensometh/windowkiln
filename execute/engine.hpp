@@ -18,6 +18,12 @@ struct RunOptions {
     std::optional<std::uint32_t> page_rows;
     std::uint32_t fan_in = 0;
     const Hooks* hooks = nullptr;
+    // Optional per-batch physical row selection. It participates in the whole
+    // window execution: only selected rows are framed, ranked and aggregated,
+    // while results keep the original physical row numbers and in-place column
+    // validity. An empty batch or an empty selection advances by the original
+    // physical length. Omitting it runs the frozen v1 pipeline unchanged.
+    SelectionProvider selection{};
 };
 
 struct RunReport {
@@ -46,7 +52,8 @@ struct ExportReport {
 using PartitionVisitor = std::function<void(const Partition&, const std::optional<CommittedPartition>&)>;
 
 PreparedWindow prepare_window(const fs::path& input, WindowSpec spec, const Hooks* hooks = nullptr,
-                              Metrics* metrics = nullptr, const BatchVisitor& visitor = {});
+                              Metrics* metrics = nullptr, const BatchVisitor& visitor = {},
+                              const SelectionProvider& selection = {});
 RunReport run_or_resume(const fs::path& input, const fs::path& job, WindowSpec spec,
                         const RunOptions& options = {}, bool resume = false);
 InspectReport inspect_job(const fs::path& job, const RunOptions& options, bool verify,

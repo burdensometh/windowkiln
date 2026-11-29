@@ -353,6 +353,11 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
     return bound;
 }
 
+void stamp_selection(BoundWindow& bound, const Digest& selection) {
+    bound.selection = selection;
+    bound.digest = sha256(encode_bound_spec(bound));
+}
+
 std::string encode_bound_spec(const BoundWindow& bound) {
     const auto& spec = bound.spec;
     std::ostringstream out;
@@ -366,6 +371,9 @@ std::string encode_bound_spec(const BoundWindow& bound) {
         << "\ndirection=" << (spec.direction == Direction::ascending ? "asc" : "desc") << '\n';
     if (spec.nulls == NullOrder::first) {
         out << "nulls=first\n";
+    }
+    if (bound.selection != Digest{}) {
+        out << "selection=" << hex(bound.selection) << '\n';
     }
     out << "frame=" << (spec.frame.unit == FrameUnit::rows ? "rows" : "range") << ','
         << endpoint_text(spec.frame.start) << ',' << endpoint_text(spec.frame.end) << "\nproject=";
@@ -410,7 +418,40 @@ BoundWindow decode_bound_spec(std::string_view text) {
         }
         schema.push_back({std::string(*name), ColumnType::int64, *validity == "nullable"});
     }
-    return bind_window(schema, parse_spec(text.substr(line_end + 1)));
+    auto body = text.substr(line_end + 1);
+    // The optional selection line is not part of the public configuration
+    // grammar. Extract it first, then bind the remaining canonical text and
+    // fold the selection back into the identity.
+    auto selection_line = body.find("\nselection=");
+    Digest selection{};
+    bool found = false;
+    std::string remaining(body);
+    if (selection_line != body.npos) {
+        const auto start = selection_line + std::string_view("\nselection=").size();
+        const auto stop = body.find('\n', start);
+        const auto value = body.substr(start, stop == body.npos ? body.npos : stop - start);
+        if (value.size() != selection.size() * 2) {
+            throw FormatError("invalid WKB1 selection digest");
+        }
+        for (std::size_t i = 0; i < selection.size(); ++i) {
+            auto nibble = [](char ch) -> unsigned {
+                if (ch >= '0' && ch <= '9') return static_cast<unsigned>(ch - '0');
+                if (ch >= 'a' && ch <= 'f') return static_cast<unsigned>(ch - 'a' + 10);
+                throw FormatError("invalid WKB1 selection digest");
+            };
+            selection[i] = static_cast<Byte>((nibble(value[i * 2]) << 4) | nibble(value[i * 2 + 1]));
+        }
+        remaining = std::string(body.substr(0, selection_line));
+        if (stop != body.npos) {
+            remaining += body.substr(stop);
+        }
+        found = true;
+    }
+    auto bound = bind_window(schema, parse_spec(remaining));
+    if (found) {
+        stamp_selection(bound, selection);
+    }
+    return bound;
 }
 
 } // namespace wk

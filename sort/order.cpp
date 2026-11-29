@@ -64,8 +64,8 @@ std::size_t input_transfer(std::size_t slots, std::uint32_t rows) {
 class SortChunk {
 public:
     SortChunk(std::uint32_t rows, RowOrdinal first, const BoundWindow& bound, Budget& budget)
-        : columns_(bound.scan_slots.size(), rows, first, &budget), indexes_(&budget),
-          bound_(bound) {
+        : columns_(bound.scan_slots.size(), rows, first, &budget), ordinals_(&budget),
+          indexes_(&budget), bound_(bound), first_(first) {
         indexes_.reserve(rows);
     }
 
@@ -86,12 +86,46 @@ public:
                 destination.put(start + row, source.value(row));
             }
         }
-        for (std::size_t row = 0; row < batch.rows(); ++row) {
-            if (columns_.ordinal(start + row) != batch.ordinal(row)) {
-                throw std::logic_error("sort chunk changed input row ordinal");
+        // Without a selection every batch is a contiguous ordinal run, so the
+        // dense mapping first_ + row is exact and no per-row storage is needed.
+        // A selection enables explicit ordinals for the whole chunk, which may
+        // leave gaps but must stay strictly increasing.
+        if (!batch.has_explicit_ordinals()) {
+            if (explicit_) {
+                throw std::logic_error("sort chunk mixed selected and full batches");
             }
+            for (std::size_t row = 0; row < batch.rows(); ++row) {
+                if (batch.ordinal(row) != first_ + start + row) {
+                    throw std::logic_error("sort chunk changed contiguous input row ordinals");
+                }
+                indexes_.push_back(static_cast<std::uint32_t>(start + row));
+            }
+            return;
+        }
+        if (!explicit_) {
+            ordinals_.reserve(columns_.rows());
+            for (std::size_t row = 0; row < start; ++row) {
+                ordinals_.push_back(first_ + row);
+            }
+            explicit_ = true;
+        }
+        std::optional<RowOrdinal> previous;
+        if (start != 0) {
+            previous = ordinals_.back();
+        }
+        for (std::size_t row = 0; row < batch.rows(); ++row) {
+            const auto ordinal = batch.ordinal(row);
+            if (previous && ordinal <= *previous) {
+                throw std::logic_error("sort chunk received non-increasing input row ordinals");
+            }
+            previous = ordinal;
+            ordinals_.push_back(ordinal);
             indexes_.push_back(static_cast<std::uint32_t>(start + row));
         }
+    }
+
+    RowOrdinal ordinal(std::size_t row) const {
+        return explicit_ ? ordinals_[row] : first_ + row;
     }
 
     void sort(Metrics& metrics) {
@@ -99,8 +133,8 @@ public:
         const auto orders = columns_.column(bound_.order_slot).view();
         const RowLess less(bound_, &metrics);
         std::sort(indexes_.begin(), indexes_.end(), [&](std::uint32_t left, std::uint32_t right) {
-            return less({partitions.value(left), orders.value(left), columns_.ordinal(left)},
-                        {partitions.value(right), orders.value(right), columns_.ordinal(right)});
+            return less({partitions.value(left), orders.value(left), ordinal(left)},
+                        {partitions.value(right), orders.value(right), ordinal(right)});
         });
     }
 
@@ -109,7 +143,7 @@ public:
         for (const auto row : indexes_) {
             auto payload = writer.payload();
             const auto slot = writer.slot();
-            layout.put(payload, 0, slot, columns_.ordinal(row));
+            layout.put(payload, 0, slot, ordinal(row));
             for (std::size_t field = 0; field < columns_.columns(); ++field) {
                 layout.put(payload, field + 1, slot, columns_.column(field).view().value(row));
             }
@@ -125,14 +159,17 @@ public:
                 cells[field] = columns_.column(field).view().value(row);
             }
             writer.append({cells[bound_.partition_slot], cells[bound_.order_slot],
-                           columns_.ordinal(row)}, cells);
+                           ordinal(row)}, cells);
         }
     }
 
 private:
     ColumnBatch columns_;
+    std::pmr::vector<RowOrdinal> ordinals_;
     std::pmr::vector<std::uint32_t> indexes_;
     const BoundWindow& bound_;
+    RowOrdinal first_;
+    bool explicit_ = false;
 };
 
 std::uint32_t chunk_capacity(std::size_t slots, std::size_t work, std::size_t transfer,
@@ -212,7 +249,8 @@ struct MergeHead {
 
 void materialize(const fs::path& run_dir, const RunDescriptor& run,
                  const OrderedFiles& paths, const BoundWindow& bound, const JobIdentity& identity,
-                 const SortPlan& plan, Budget& budget, Metrics& metrics, const Hooks* hooks) {
+                 const SortPlan& plan, std::uint64_t input_rows, Budget& budget, Metrics& metrics,
+                 const Hooks* hooks) {
     const auto fields = order_fields(bound);
     VectorPageReader reader(run_path(run_dir, run.generation, run.ordinal), PageRole::run,
                             identity, fields, budget, hooks, &metrics, plan.page_rows);
@@ -220,7 +258,7 @@ void materialize(const fs::path& run_dir, const RunDescriptor& run,
     if (reader.descriptor().rows != run.rows) {
         throw FormatError("final sort run row count changed");
     }
-    OrderedAssembler writer(paths, identity, bound, plan, budget, metrics);
+    OrderedAssembler writer(paths, identity, bound, plan, budget, metrics, input_rows);
     std::array<Cell, max_columns> values{};
     auto cells = std::span(values).first(bound.scan_slots.size());
     for (std::uint64_t row = 0; row < run.rows; ++row) {
@@ -235,13 +273,13 @@ void materialize(const fs::path& run_dir, const RunDescriptor& run,
 }
 
 void materialize_resident(ProjectedScan& scan, const OrderedFiles& paths, const BoundWindow& bound,
-                          const JobIdentity& identity, const SortPlan& plan, Budget& budget,
-                          Metrics& metrics) {
+                          const JobIdentity& identity, const SortPlan& plan,
+                          std::uint64_t input_rows, Budget& budget, Metrics& metrics) {
     SortChunk chunk(static_cast<std::uint32_t>(paths.rows), 0, bound, budget);
     fill_chunk(chunk, scan, plan.page_rows);
     scan.require_end();
     chunk.sort(metrics);
-    OrderedAssembler writer(paths, identity, bound, plan, budget, metrics);
+    OrderedAssembler writer(paths, identity, bound, plan, budget, metrics, input_rows);
     chunk.write(writer);
     writer.finish();
     metrics.in_memory_rows = paths.rows;
@@ -410,15 +448,18 @@ fs::path sort_directory(const fs::path& directory) {
 
 OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_directory,
                                     const BoundWindow& bound, const JobIdentity& identity,
-                                    const SortPlan& plan, std::uint64_t expected_rows, Budget& budget,
-                                    Metrics& metrics, const Hooks* hooks) {
+                                    const SortPlan& plan, std::uint64_t expected_rows,
+                                    std::uint64_t input_rows, Budget& budget, Metrics& metrics,
+                                    const Hooks* hooks, SelectionProvider selection) {
     const auto started = Clock::now();
     ProjectedScan scan(input, bound.input_schema, bound.scan_slots, expected_rows, hooks,
-                       metrics, budget);
+                       metrics, budget, std::move(selection));
     OrderedFiles files{ordered_path(job_directory), catalog_path(job_directory), expected_rows, 0};
+    // The physical ordinal namespace is the unselected input extent; a selection
+    // only removes rows from it.
     std::uint64_t round = 0;
     if (expected_rows <= plan.resident_rows) {
-        materialize_resident(scan, files, bound, identity, plan, budget, metrics);
+        materialize_resident(scan, files, bound, identity, plan, input_rows, budget, metrics);
     } else {
         const auto directory = sort_directory(job_directory);
         fs::create_directory(directory);
@@ -444,7 +485,8 @@ OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_d
             ++metrics.merge_rounds;
         }
         const auto final_run = open_run(directory, round, 0, bound, identity, hooks, metrics);
-        materialize(directory, final_run, files, bound, identity, plan, budget, metrics, hooks);
+        materialize(directory, final_run, files, bound, identity, plan, input_rows, budget, metrics,
+                    hooks);
         erase_run(directory, final_run.generation, final_run.ordinal, metrics);
         fs::remove(directory);
     }
@@ -455,7 +497,7 @@ OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_d
     OrderedReader rows(files.rows_path, bound, identity, plan.page_rows, budget, metrics, hooks);
     files.partitions = catalog.partitions();
     catalog.verify(files.partitions, expected_rows);
-    rows.verify(catalog, expected_rows);
+    rows.verify(catalog, expected_rows, input_rows);
     files.rows_digest = rows.reader().digest();
     files.catalog_digest = catalog.reader().digest();
     metrics.order_ns = static_cast<std::uint64_t>(
@@ -510,7 +552,8 @@ void OrderedReader::visit_windows(std::uint64_t begin, std::uint64_t end,
     }
 }
 
-void OrderedReader::verify(CatalogReader& catalog, std::uint64_t expected_rows) {
+void OrderedReader::verify(CatalogReader& catalog, std::uint64_t expected_rows,
+                           std::uint64_t input_rows) {
     if (rows() != expected_rows) {
         throw FormatError("WKO1 ordered rows differ from manifest");
     }
@@ -528,7 +571,7 @@ void OrderedReader::verify(CatalogReader& catalog, std::uint64_t expected_rows) 
                 }
                 end = checked_add(end, rows_.entry().bytes);
             }
-            if (found.partition != partition.key || found.ordinal >= expected_rows ||
+            if (found.partition != partition.key || found.ordinal >= input_rows ||
                 (previous && !less(*previous, found))) {
                 throw FormatError("WKO1 rows violate partition directory or stable order");
             }

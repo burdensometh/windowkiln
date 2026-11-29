@@ -47,6 +47,9 @@ std::array<Byte, manifest_bytes> encode_manifest(const Manifest& manifest) {
     put_le(bytes, 272, manifest.merge_rounds);
     put_le(bytes, 280, manifest.merged_runs);
     put_le(bytes, 288, manifest.comparisons);
+    // Store the number of physically excluded rows so that the frozen v1 jobs
+    // (and every no-selection job) keep zero in this previously reserved slot.
+    put_le(bytes, 296, checked_sub(manifest.input_rows, manifest.selected_rows));
     put_le(bytes, 304, manifest.in_memory_rows);
     seal_crc(bytes);
     return bytes;
@@ -55,7 +58,6 @@ std::array<Byte, manifest_bytes> encode_manifest(const Manifest& manifest) {
 Manifest decode_manifest(std::span<const Byte> bytes) {
     check_common(bytes, v1);
     require_crc(bytes, "WKM1 manifest");
-    require_zero(bytes.subspan(296, 8), "WKM1 manifest");
     require_zero(bytes.subspan(312, 4), "WKM1 manifest");
     Manifest found;
     found.identity = {get_digest(bytes, 16), get_digest(bytes, 48), get_digest(bytes, 80)};
@@ -74,11 +76,16 @@ Manifest decode_manifest(std::span<const Byte> bytes) {
     found.merge_rounds = load_le<std::uint64_t>(bytes, 272);
     found.merged_runs = load_le<std::uint64_t>(bytes, 280);
     found.comparisons = load_le<std::uint64_t>(bytes, 288);
+    const auto excluded = load_le<std::uint64_t>(bytes, 296);
     found.in_memory_rows = load_le<std::uint64_t>(bytes, 304);
+    if (excluded > found.input_rows) {
+        throw FormatError("WKM1 selected rows exceed the physical input extent");
+    }
+    found.selected_rows = found.input_rows - excluded;
 
     if (found.page_rows == 0 || found.page_rows > max_page_rows ||
-        found.committed > found.partitions || found.partitions > found.input_rows ||
-        found.committed_rows > found.input_rows ||
+        found.committed > found.partitions || found.partitions > found.selected_rows ||
+        found.committed_rows > found.selected_rows ||
         (found.committed == 0 && (found.prefix_digest != Digest{} || found.committed_rows != 0))) {
         throw FormatError("WKM1 invalid dimensions or committed prefix");
     }
@@ -96,12 +103,13 @@ Manifest decode_manifest(std::span<const Byte> bytes) {
         const bool complete = found.phase == Phase::complete;
         if (found.generation != checked_add(found.committed, 1) ||
             complete != (found.committed == found.partitions) ||
-            complete != (found.committed_rows == found.input_rows) ||
+            complete != (found.committed_rows == found.selected_rows) ||
             found.order_digest == Digest{} || found.catalog_digest == Digest{}) {
             throw FormatError("WKM1 phase, generation and prefix disagree");
         }
         if (found.in_memory_rows != 0 &&
-            (found.in_memory_rows != found.input_rows || found.initial_runs || found.merge_rounds)) {
+            (found.in_memory_rows != found.selected_rows || found.initial_runs ||
+             found.merge_rounds)) {
             throw FormatError("WKM1 resident order metrics disagree with published rows");
         }
         break;
@@ -195,10 +203,13 @@ File lock_job_writer(const fs::path& root, bool create) {
 }
 
 Manifest create_job(const fs::path& root, const BoundWindow& bound, const JobIdentity& identity,
-                     std::uint64_t input_bytes, std::uint64_t input_rows, std::uint32_t page_rows,
-                     Metrics& metrics) {
+                     std::uint64_t input_bytes, std::uint64_t input_rows,
+                     std::uint64_t selected_rows, std::uint32_t page_rows, Metrics& metrics) {
     if (fs::exists(manifest_path(root))) {
         throw std::invalid_argument("job already exists; use resume");
+    }
+    if (selected_rows > input_rows) {
+        throw std::invalid_argument("selected rows exceed the physical input extent");
     }
     for (const auto& entry : fs::directory_iterator(root)) {
         const auto name = entry.path().filename();
@@ -226,6 +237,7 @@ Manifest create_job(const fs::path& root, const BoundWindow& bound, const JobIde
     manifest.page_rows = page_rows;
     manifest.input_bytes = input_bytes;
     manifest.input_rows = input_rows;
+    manifest.selected_rows = selected_rows;
     replace_manifest(root, manifest, metrics);
     return manifest;
 }
@@ -285,7 +297,7 @@ void discard_unpublished(const fs::path& root, const Manifest& manifest, Metrics
 
 void publish_order(const fs::path& root, Manifest& manifest, const OrderedFiles& files,
                    Metrics& metrics) {
-    if (manifest.phase != Phase::preparing || files.rows != manifest.input_rows ||
+    if (manifest.phase != Phase::preparing || files.rows != manifest.selected_rows ||
         files.rows_path != ordered_path(root) || files.catalog_path != catalog_path(root) ||
         (files.rows == 0) != (files.partitions == 0)) {
         throw std::logic_error("invalid ordered publication");

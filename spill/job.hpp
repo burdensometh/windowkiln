@@ -20,6 +20,9 @@ struct Manifest {
     std::uint64_t generation = 0;
     std::uint64_t input_rows = 0;
     std::uint64_t input_bytes = 0;
+    // Physical rows that survive the caller's per-batch selection. Equals
+    // input_rows when no selection was supplied.
+    std::uint64_t selected_rows = 0;
     std::uint64_t partitions = 0;
     std::uint64_t committed = 0;
     std::uint64_t committed_rows = 0;
@@ -45,8 +48,8 @@ fs::path staged_result_path(const fs::path& root, std::uint64_t ordinal, std::ui
 File lock_job_writer(const fs::path& root, bool create);
 
 Manifest create_job(const fs::path& root, const BoundWindow& bound, const JobIdentity& identity,
-                    std::uint64_t input_bytes, std::uint64_t input_rows, std::uint32_t page_rows,
-                    Metrics& metrics);
+                    std::uint64_t input_bytes, std::uint64_t input_rows,
+                    std::uint64_t selected_rows, std::uint32_t page_rows, Metrics& metrics);
 Manifest open_manifest(const fs::path& root, const Hooks* hooks, Metrics& metrics);
 BoundWindow read_job_spec(const fs::path& root, const Manifest& manifest,
                           const Hooks* hooks, Metrics& metrics);

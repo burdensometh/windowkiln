@@ -60,6 +60,13 @@ std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b) {
     return a * b;
 }
 
+std::uint64_t checked_sub(std::uint64_t a, std::uint64_t b) {
+    if (b > a) {
+        throw FormatError("integer underflow computing file size");
+    }
+    return a - b;
+}
+
 std::size_t as_size(std::uint64_t value) {
     if (value > std::numeric_limits<std::size_t>::max()) {
         throw FormatError("file field exceeds addressable memory");

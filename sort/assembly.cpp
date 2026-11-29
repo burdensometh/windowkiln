@@ -4,17 +4,22 @@ namespace wk {
 
 OrderedAssembler::OrderedAssembler(const OrderedFiles& paths, const JobIdentity& identity,
                                    const BoundWindow& bound, const SortPlan& plan,
-                                   Budget& memory, Metrics& metrics)
+                                   Budget& memory, Metrics& metrics, std::uint64_t input_rows)
     : bound_(bound), less_(bound),
       rows_(paths.rows_path,
             {PageRole::ordered, identity, 0, 1,
              static_cast<std::uint32_t>(bound.scan_slots.size() + 1), plan.page_rows},
             order_fields(bound), memory, metrics),
-      catalog_(paths.catalog_path, identity, memory, metrics), expected_(paths.rows) {}
+      catalog_(paths.catalog_path, identity, memory, metrics), expected_(paths.rows),
+      expected_input_rows_(input_rows) {}
 
 void OrderedAssembler::append(const OrderKey& key, std::span<const Cell> cells) {
+    // Ordinals need not be contiguous when a selection removes physical rows;
+    // they must simply be unique and bounded so the published run stays a
+    // partial order over the selected subset.
     if (cells.size() != bound_.scan_slots.size() || next_ >= expected_ ||
-        key.ordinal >= expected_ || cells[bound_.partition_slot] != key.partition ||
+        key.ordinal >= expected_input_rows_ ||
+        cells[bound_.partition_slot] != key.partition ||
         cells[bound_.order_slot] != key.order || (previous_ && !less_(*previous_, key))) {
         throw FormatError("ordered assembly received an invalid projected row or ordering key");
     }

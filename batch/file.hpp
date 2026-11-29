@@ -19,9 +19,21 @@ struct InputDescription {
     std::uint64_t batches = 0;
     std::uint64_t rows = 0;
     std::uint64_t empty_batches = 0;
+    // Rows that survive the caller's selection, and the canonical digest of
+    // that selection. Both are zero when no selection is supplied.
+    std::uint64_t selected_rows = 0;
+    Digest selection_digest{};
 };
 
 using BatchVisitor = std::function<void(const BatchDescriptor&)>;
+
+// A selection vector holds physical row positions within one input batch. The
+// positions must be strictly increasing and lie inside the batch. Returning an
+// empty optional selects every row of the batch; an empty vector selects none.
+// The provider is consulted once per batch during the prepare pass and again
+// during ordering, so it must be deterministic.
+using SelectionPositions = std::vector<std::uint32_t>;
+using SelectionProvider = std::function<std::optional<SelectionPositions>(const BatchDescriptor&)>;
 
 class BatchReader {
 public:
@@ -32,7 +44,14 @@ public:
     std::optional<BatchDescriptor> next(bool verify_payload = true);
     ColumnBatch project(const BatchDescriptor& batch, std::uint32_t begin, std::uint32_t rows,
                         std::span<const std::uint16_t> slots, std::pmr::memory_resource* memory);
-    InputDescription describe(const BatchVisitor& visitor = {});
+    // Projects an arbitrary, strictly increasing set of physical positions. The
+    // returned batch keeps the original physical ordinals for every row.
+    ColumnBatch project_rows(const BatchDescriptor& batch,
+                             std::span<const std::uint32_t> positions,
+                             std::span<const std::uint16_t> slots,
+                             std::pmr::memory_resource* memory);
+    InputDescription describe(const BatchVisitor& visitor = {},
+                              const SelectionProvider& selection = {});
 
 private:
     File file_;

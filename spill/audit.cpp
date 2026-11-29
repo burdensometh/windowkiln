@@ -66,7 +66,7 @@ void audit_order(const fs::path& root, const Manifest& manifest, const BoundWind
     VectorPageReader reader(ordered_path(root), PageRole::ordered, manifest.identity,
                             order_fields(bound), memory, hooks, &metrics, manifest.page_rows);
     require_descriptor(reader.descriptor(), 0, 1, static_cast<std::uint32_t>(bound.scan_slots.size() + 1));
-    if (reader.descriptor().rows != manifest.input_rows) {
+    if (reader.descriptor().rows != manifest.selected_rows) {
         throw FormatError("WKO1 rows differ from manifest during page audit");
     }
     walk_vectors(reader, summary, visitor);
@@ -130,7 +130,7 @@ PageAudit audit_published_pages(const fs::path& root, const Manifest& manifest,
     }
     audit_order(root, manifest, bound, memory, metrics, hooks, summary, visitor);
     CatalogReader catalog(catalog_path(root), manifest.identity, memory, hooks, metrics);
-    catalog.verify(manifest.partitions, manifest.input_rows);
+    catalog.verify(manifest.partitions, manifest.selected_rows);
     audit_catalog(catalog, memory, summary, visitor, manifest.catalog_digest);
     audit_results(root, manifest, bound, catalog, memory, metrics, hooks, summary, visitor);
     return summary;
@@ -144,7 +144,7 @@ RunAudit audit_run(const fs::path& path, const Manifest& manifest, const BoundWi
                             &report.metrics, manifest.page_rows);
     const auto& header = reader.descriptor();
     report.run = {header.generation, header.ordinal, header.rows};
-    if (header.rows == 0 || header.rows > manifest.input_rows) {
+    if (header.rows == 0 || header.rows > manifest.selected_rows) {
         throw FormatError("WKR1 run row count falls outside its job extent");
     }
     PageWalk walk(reader.reader(), report.pages, visitor);

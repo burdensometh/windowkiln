@@ -37,6 +37,18 @@ functions=sum:amount:total,count:amount:present,count_all:physical,row_number:rn
 
 Partitions sort by key ascending, with a single NULL partition at the front. A partition sorts by its declared direction and NULL placement. Original 64-bit row ordinals break ties. Peer equality uses only the sort key, including two NULL keys. Empty input batches assign no ordinals.
 
+### Per-batch row selection
+
+A caller may supply a selection vector for every input batch that picks rows by physical position within that batch. The selection participates in the whole window execution: only selected rows are sorted, framed, peered, ranked and aggregated, so `ROWS` offsets and peer spans count selected rows only and `RANGE` frames include only selected keys. Results still carry the original physical `row_ordinal`, and projected columns and SUM keep their in-place validity.
+
+- A missing batch entry, or a provider that returns no value for a batch, selects every row of that batch. An empty position list selects none.
+- An empty selection and an empty batch advance by the original physical length: the next batch's physical positions and original row ordinals do not depend on whether any earlier batch was selected.
+- Positions must be strictly increasing and inside the batch; the engine rejects anything else during binding.
+- The selected physical ordinals are hashed into the bound specification, so two different selections of the same file have different job identities and cannot share a published prefix. Resuming a selected job requires the same deterministic selection.
+- Omitting the selection leaves the frozen v1 pipeline and its identities unchanged, so existing jobs still resume byte for byte.
+
+The `wk` driver reads a selection file with one `BATCH:POS[,POS...]` line per batch; a line with an empty list selects no rows and an unmentioned batch selects every row (`--select FILE`).
+
 - `ROWS` offsets are partition-relative. The engine computes both logical endpoints in a wide integer and intersects the resulting half-open interval with the partition. An interval entirely outside the partition is empty.
 - `RANGE` uses the sort-direction-normalized signed 128-bit axis. Finite endpoints include matching threshold values and search the non-NULL run of keys. For a NULL anchor, finite endpoints select the corresponding edge of its NULL peer span. `current` selects the corresponding peer edge for all keys. Unbounded endpoints select the entire partition edge.
 - The start and end spellings are `unbounded_preceding`, `preceding:N`, `current`, `following:N`, and `unbounded_following`. `N` is an unsigned 64-bit integer. Zero offsets normalize to `current`. Reversed bounds and unbounded directions on the wrong side fail during binding.
@@ -72,7 +84,7 @@ The benchmark uses fixed workloads for cross-page peers, a skewed partition, rep
 
 ## C++ entry points
 
-Link `windowkiln` and include `execute/engine.hpp`. Generate inputs with `BatchWriter`, bind with `prepare_window`, and execute or recover with `run_or_resume`. `visit_committed` supplies verified result pages and `ResultBatchView::column<T>` gives a typed nullable slice using `int64_t`, `uint64_t`, or `wk::Wide`. The view and its slices are borrowed for the callback. Ordered column windows are also borrowed for the duration of their callback.
+Link `windowkiln` and include `execute/engine.hpp`. Generate inputs with `BatchWriter`, bind with `prepare_window`, and execute or recover with `run_or_resume`. `visit_committed` supplies verified result pages and `ResultBatchView::column<T>` gives a typed nullable slice using `int64_t`, `uint64_t`, or `wk::Wide`. The view and its slices are borrowed for the callback. Ordered column windows are also borrowed for the duration of their callback. Set `RunOptions::selection` to a `SelectionProvider` to run with per-batch physical row selection; it must be deterministic because it is called once per pass.
 
 ```cpp
 #include "execute/engine.hpp"

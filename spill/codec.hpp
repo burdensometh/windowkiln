@@ -26,6 +26,7 @@ std::string decimal(Wide value);
 
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b);
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b);
+std::uint64_t checked_sub(std::uint64_t a, std::uint64_t b);
 std::size_t as_size(std::uint64_t value);
 
 struct CommonHeader {
