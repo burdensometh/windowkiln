@@ -17,7 +17,11 @@ constexpr std::string_view help = R"(WindowKiln v1
   wk resume  --input FILE --spec FILE --job DIR [plan options] [--stop-after EVENT[:N]]
   wk inspect --job DIR [--verify] [--partitions] [--pages] [--memory-bytes N]
   wk inspect --job DIR --run FILE [--pages] [--memory-bytes N]
-  wk export  --job DIR --output FILE [--require-complete] [--memory-bytes N]
+  wk export  --job DIR --output FILE [--require-complete] [--order input-row] [--memory-bytes N]
+
+Export order defaults to the committed partition sequence. `--order input-row` emits
+the same committed prefix strictly by original input row ordinal; the committed
+prefix is the manifest snapshot taken when the export opens.
 
 Events are initial-run, order-files, output, prefix, and manifest. N is the zero-based
 run or partition ordinal (the merge round for order-files). A stop exits 86.
@@ -42,7 +46,7 @@ bool allowed(std::string_view action, std::string_view option) {
                option == "--run";
     }
     if (action == "export") {
-        return option == "--output" || option == "--require-complete";
+        return option == "--output" || option == "--require-complete" || option == "--order";
     }
     return option == "--input" || option == "--spec" || option == "--page-rows" ||
            option == "--fan-in" || (action != "bind" && option == "--stop-after") ||
@@ -316,13 +320,23 @@ void execute(std::string_view action, const Options& options) {
         return;
     }
     if (action == "export") {
+        ExportOrder order = ExportOrder::committed;
+        if (options.contains("--order")) {
+            const auto value = required(options, "--order");
+            if (value == "input-row") {
+                order = ExportOrder::input_row;
+            } else if (value != "committed") {
+                usage("unknown export order " + std::string(value));
+            }
+        }
         auto report = export_committed(job, required(options, "--output"), plan,
-                                       options.contains("--require-complete"));
+                                       options.contains("--require-complete"), order);
         std::cout << "{\"job\":";
         manifest_json(report.manifest);
-        std::cout << ",\"result_sha256\":\"" << hex(report.result_digest) << "\",\"rows\":" << report.rows
-                  << ",\"bytes\":" << report.bytes << ",\"metrics\":" << metrics_json(report.metrics)
-                  << "}\n";
+        std::cout << ",\"order\":\"" << (order == ExportOrder::input_row ? "input-row" : "committed")
+                  << "\",\"result_sha256\":\"" << hex(report.result_digest) << "\",\"rows\":"
+                  << report.rows << ",\"bytes\":" << report.bytes << ",\"metrics\":"
+                  << metrics_json(report.metrics) << "}\n";
         return;
     }
 

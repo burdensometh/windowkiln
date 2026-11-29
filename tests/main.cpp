@@ -490,6 +490,112 @@ void flip_byte(const fs::path& path, std::uint64_t offset) {
     file.sync();
 }
 
+std::vector<std::string> read_lines(const fs::path& path) {
+    std::ifstream input(path);
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(input, line);) {
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+std::int64_t csv_ordinal(const std::string& line) {
+    // Header: partition_key,order_key,row_ordinal,...
+    std::size_t start = 0;
+    for (int field = 0; field < 2; ++field) {
+        start = line.find(',', start) + 1;
+    }
+    const auto end = line.find(',', start);
+    return std::stoll(line.substr(start, end - start));
+}
+
+void input_row_order_export() {
+    TestDirectory temp;
+    const auto data = dataset(613);
+    constexpr std::size_t pieces[] = {23, 7, 149};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    auto spec = window();
+    auto options = plan(11, spec, true);
+    const auto job = temp.path / "job";
+    run_or_resume(input, job, spec, options);
+
+    const auto committed = export_committed(job, temp.path / "committed.csv", options, true);
+    const auto first = export_committed(job, temp.path / "input-order.csv", options, true,
+                                        ExportOrder::input_row);
+    check(first.rows == data.size() && first.rows == committed.rows, "input-row export row count");
+
+    auto lines = read_lines(temp.path / "input-order.csv");
+    check(!lines.empty(), "input-row export is empty");
+    lines.erase(lines.begin());
+    check(lines.size() == data.size(), "input-row export line count");
+    std::int64_t previous = -1;
+    for (const auto& line : lines) {
+        const auto ordinal = csv_ordinal(line);
+        check(ordinal == previous + 1, "input-row export is not strictly ascending by ordinal");
+        previous = ordinal;
+    }
+    check(previous == static_cast<std::int64_t>(data.size()) - 1, "input-row export orphaned rows");
+
+    // Both exports must describe the same multiset of rows, just reordered.
+    auto sorted_lines = [](std::vector<std::string> rows) {
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    auto committed_lines = read_lines(temp.path / "committed.csv");
+    committed_lines.erase(committed_lines.begin());
+    check(sorted_lines(lines) == sorted_lines(committed_lines),
+          "input-row export changed row content or receipts");
+
+    // Order must not depend on the plan that produced the job. Page row count is
+    // fixed per job, so a second job with a different page size and budget stands
+    // in for a different plan.
+    const auto alt_job = temp.path / "alt-job";
+    const auto alt_options = plan(31, spec, true);
+    run_or_resume(input, alt_job, spec, alt_options);
+    const auto other = export_committed(alt_job, temp.path / "variant.csv", alt_options, true,
+                                        ExportOrder::input_row);
+    check(other.result_digest == first.result_digest,
+          "input-row export changed with a different page size or plan");
+
+    for (const std::size_t budget : {options.memory_bytes, std::size_t{60000},
+                                     std::size_t{250000}}) {
+        RunOptions tight;
+        tight.memory_bytes = budget;
+        const auto bounded = export_committed(job, temp.path / "budget.csv", tight, true,
+                                              ExportOrder::input_row);
+        check(bounded.result_digest == first.result_digest,
+              "input-row export changed with the memory budget");
+        check(bounded.metrics.peak_memory_bytes <= budget, "input-row export exceeded its budget");
+    }
+
+    // The default remains the committed partition order.
+    const auto again = export_committed(job, temp.path / "committed-again.csv", options, true);
+    check(again.result_digest == committed.result_digest, "default export order changed");
+
+    // A partial job exports exactly its committed prefix, still in input-row order.
+    const auto partial = temp.path / "partial";
+    fault_child(input, partial, spec, options, Event::manifest_synced, 1);
+    const auto prefix = export_committed(partial, temp.path / "prefix.csv", options, false,
+                                         ExportOrder::input_row);
+    const auto state = inspect_job(partial, options, false).manifest;
+    check(state.phase == Phase::ordered && state.committed == 2 && state.committed < state.partitions,
+          "partial job did not stop inside its suffix");
+    check(prefix.rows == state.committed_rows && prefix.rows < data.size(),
+          "input-row export leaked uncommitted rows");
+    auto prefix_lines = read_lines(temp.path / "prefix.csv");
+    prefix_lines.erase(prefix_lines.begin());
+    previous = -1;
+    for (const auto& line : prefix_lines) {
+        const auto ordinal = csv_ordinal(line);
+        check(ordinal > previous, "partial input-row export is not strictly ascending");
+        previous = ordinal;
+    }
+    rejects<FormatError>([&] {
+        export_committed(partial, temp.path / "nope.csv", options, true, ExportOrder::input_row);
+    }, "pending suffix");
+}
+
 void checksum_and_empty() {
     TestDirectory temp;
     const auto data = dataset(809);
@@ -533,6 +639,11 @@ void checksum_and_empty() {
     check(output.rows == 0 && output.bytes > 0 && output.manifest.generation == 1 &&
           output.manifest.partitions == 0 && output.manifest.phase == Phase::complete,
           "zero-row jobs publish a typed header and complete empty directory");
+    const auto empty_input_order = export_committed(
+        empty_job, temp.path / "empty-input-order.csv", options, true, ExportOrder::input_row);
+    check(empty_input_order.rows == 0 && empty_input_order.bytes == output.bytes &&
+          empty_input_order.result_digest == output.result_digest,
+          "zero-row input-row export differs from the committed empty export");
     verify_oracle(empty_job, options, {});
 }
 
@@ -544,6 +655,7 @@ int main() {
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
+        std::pair{"input_row_order_export", &input_row_order_export},
         std::pair{"checksum_and_empty", &checksum_and_empty}
     };
     unsigned fail = 0;

@@ -43,6 +43,11 @@ struct ExportReport {
     Metrics metrics;
 };
 
+// Committed order is the job's partition/order sequence. Input row order emits
+// only the committed prefix and orders its rows strictly by the original input
+// ordinal; the prefix is pinned by the manifest snapshot taken at open.
+enum class ExportOrder : std::uint8_t { committed, input_row };
+
 using PartitionVisitor = std::function<void(const Partition&, const std::optional<CommittedPartition>&)>;
 
 PreparedWindow prepare_window(const fs::path& input, WindowSpec spec, const Hooks* hooks = nullptr,
@@ -56,6 +61,7 @@ RunAudit inspect_run(const fs::path& job, const fs::path& run, const RunOptions&
 Manifest visit_committed(const fs::path& job, const RunOptions& options,
                          const ResultVisitor& visitor);
 ExportReport export_committed(const fs::path& job, const fs::path& csv,
-                              const RunOptions& options = {}, bool require_complete = false);
+                              const RunOptions& options = {}, bool require_complete = false,
+                              ExportOrder order = ExportOrder::committed);
 
 } // namespace wk

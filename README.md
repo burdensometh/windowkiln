@@ -17,6 +17,7 @@ build/wk bind --input var/input.wkcb --spec config/demo.wks
 build/wk run --input var/input.wkcb --spec config/demo.wks --job var/job
 build/wk inspect --job var/job --verify --partitions
 build/wk export --job var/job --output var/result.csv --require-complete
+build/wk export --job var/job --output var/result-by-input.csv --order input-row
 ```
 
 A job directory holds the durable ordering and result data. Keep the input available and immutable until the job is complete. `resume` takes the same three required arguments as `run` and matches the full input SHA-256 and normalized bound specification before reusing any published data. Memory and fan-in can be changed on a retry. The page row count is fixed when a job is created.
@@ -54,6 +55,8 @@ A job initially publishes `PREPARING`. Once both ordered files are durable and v
 
 `inspect --verify` validates the referenced pages, checksums, ordering and result receipts. `--partitions` lists the catalog, visible generations and segment hashes. `--pages` walks the published page indexes and emits page locations and CRCs. To verify an archived or unpublished WKR1 with the associated job's comparator and slot mapping, use `wk inspect --job DIR --run FILE [--pages]`. These extended forms emit newline-delimited JSON with a final summary. A prefix export includes precisely the committed rows. Use `--require-complete` to require the suffix, and write CSV outside the job directory.
 
+`export` defaults to the committed partition sequence. `--order input-row` instead emits the same committed prefix strictly ascending by the original 64-bit input row ordinal (`row_ordinal`). Each row keeps its recorded partition, order key and frame/peer receipts, and both exports describe the same row multiset. The mode pins the committed prefix from the manifest snapshot taken when the export opens, so it supports partially completed jobs; `--require-complete` still rejects a pending suffix under the existing rule. Rows are spooled to a bounded external sort beside the output file, so a result larger than the memory budget still produces CSV. The output order is independent of page size, memory budget, and fan-in; the export report records `"order"` and the peak memory evidence in `metrics.peak_memory_bytes`.
+
 The metrics include resident rows, run and merge counts, comparator calls, page and index reads, frame members visited, retries, I/O bytes, phase times, and memory and temporary-disk watermarks. Current and peak temporary bytes measure logical file lengths under the job directory. A live read-side disk count is an observation during the directory walk.
 
 ## Samples, recovery, and benchmarks
@@ -72,7 +75,7 @@ The benchmark uses fixed workloads for cross-page peers, a skewed partition, rep
 
 ## C++ entry points
 
-Link `windowkiln` and include `execute/engine.hpp`. Generate inputs with `BatchWriter`, bind with `prepare_window`, and execute or recover with `run_or_resume`. `visit_committed` supplies verified result pages and `ResultBatchView::column<T>` gives a typed nullable slice using `int64_t`, `uint64_t`, or `wk::Wide`. The view and its slices are borrowed for the callback. Ordered column windows are also borrowed for the duration of their callback.
+Link `windowkiln` and include `execute/engine.hpp`. Generate inputs with `BatchWriter`, bind with `prepare_window`, and execute or recover with `run_or_resume`. `visit_committed` supplies verified result pages and `ResultBatchView::column<T>` gives a typed nullable slice using `int64_t`, `uint64_t`, or `wk::Wide`. The view and its slices are borrowed for the callback. Ordered column windows are also borrowed for the duration of their callback. `export_committed` takes an optional `ExportOrder`; pass `ExportOrder::input_row` for the ordinal-ordered prefix export.
 
 ```cpp
 #include "execute/engine.hpp"
