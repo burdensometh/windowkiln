@@ -4,7 +4,17 @@
 
 namespace wk {
 
-enum class PageRole : std::uint32_t { run = 1, ordered = 2, catalog = 3, result = 4 };
+enum class PageRole : std::uint32_t {
+    run = 1,
+    ordered = 2,
+    catalog = 3,
+    result = 4,
+    // Narrow external-sort run: stable order key plus the original row ordinal.
+    // Its payload is recovered by that ordinal from the staging store.
+    key_run = 5,
+    // Ordinal-addressable projected payload staging (temporary, under runs/).
+    payload = 6
+};
 
 struct JobIdentity {
     Digest input;
@@ -79,5 +89,18 @@ private:
 
 void require_descriptor(const PageDescriptor& descriptor, std::uint64_t ordinal,
                         std::uint64_t generation, std::uint32_t columns);
+
+// Reads a paged header's role and dimensions without checking the job identity, so an
+// archived run can be classified before the owning job's comparator is applied.
+struct PageHeaderInfo {
+    PageRole role;
+    std::uint64_t ordinal;
+    std::uint64_t generation;
+    std::uint32_t columns;
+    std::uint32_t rows_per_page;
+    std::uint64_t rows;
+};
+
+PageHeaderInfo read_page_header(const fs::path& path);
 
 } // namespace wk

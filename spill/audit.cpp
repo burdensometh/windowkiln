@@ -114,6 +114,8 @@ void audit_results(const fs::path& root, const Manifest& manifest, const BoundWi
 std::string_view page_role_name(PageRole role) {
     switch (role) {
     case PageRole::run: return "run";
+    case PageRole::key_run: return "key-run";
+    case PageRole::payload: return "payload";
     case PageRole::ordered: return "ordered";
     case PageRole::catalog: return "catalog";
     case PageRole::result: return "result";
@@ -139,26 +141,30 @@ PageAudit audit_published_pages(const fs::path& root, const Manifest& manifest,
 RunAudit audit_run(const fs::path& path, const Manifest& manifest, const BoundWindow& bound,
                    Budget& memory, const Hooks* hooks, const PageVisitor& visitor) {
     RunAudit report{};
-    auto fields = order_fields(bound);
-    VectorPageReader reader(path, PageRole::run, manifest.identity, fields, memory, hooks,
+    const auto header = read_page_header(path);
+    const bool narrow = header.role == PageRole::key_run;
+    auto fields = narrow ? key_fields(bound) : order_fields(bound);
+    VectorPageReader reader(path, header.role, manifest.identity, fields, memory, hooks,
                             &report.metrics, manifest.page_rows);
-    const auto& header = reader.descriptor();
-    report.run = {header.generation, header.ordinal, header.rows};
-    if (header.rows == 0 || header.rows > manifest.input_rows) {
+    const auto& descriptor = reader.descriptor();
+    report.run = {descriptor.generation, descriptor.ordinal, descriptor.rows};
+    if (descriptor.rows == 0 || descriptor.rows > manifest.input_rows) {
         throw FormatError("WKR1 run row count falls outside its job extent");
     }
     PageWalk walk(reader.reader(), report.pages, visitor);
     const RowLess less(bound, &report.metrics);
     std::optional<OrderKey> previous;
-    for (std::uint64_t page = 0; page < header.pages; ++page) {
+    for (std::uint64_t page = 0; page < descriptor.pages; ++page) {
         reader.load(page);
         const auto& entry = reader.entry();
         walk.page(page, entry);
         const auto& layout = reader.layout();
         auto payload = reader.payload();
         for (std::uint32_t row = 0; row < entry.rows; ++row) {
-            const OrderKey key{layout.get_int64(payload, 1 + bound.partition_slot, row),
-                               layout.get_int64(payload, 1 + bound.order_slot, row),
+            const auto partition_field = narrow ? 1 : 1 + bound.partition_slot;
+            const auto order_field = narrow ? 2 : 1 + bound.order_slot;
+            const OrderKey key{layout.get_int64(payload, partition_field, row),
+                               layout.get_int64(payload, order_field, row),
                                layout.get_uint64(payload, 0, row)};
             if (key.ordinal >= manifest.input_rows || (previous && !less(*previous, key))) {
                 throw FormatError("WKR1 row ordinal or ordering key violates the job comparator");

@@ -43,6 +43,8 @@ SortPlan plan_sort(const BoundWindow& bound, std::uint32_t page_rows, std::size_
                    std::uint32_t requested_fan_in);
 std::vector<VectorField> order_fields(const BoundWindow& bound);
 std::vector<VectorField> result_fields(const BoundWindow& bound);
+// Narrow external-sort run layout: original row ordinal, partition key, order key.
+std::vector<VectorField> key_fields(const BoundWindow& bound);
 
 struct RunDescriptor {
     std::uint64_t generation;

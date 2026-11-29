@@ -34,6 +34,8 @@ add_executable(wk_fixture tools/fixture.cpp)
 target_link_libraries(wk_fixture PRIVATE windowkiln)
 add_executable(wk_bench tools/bench.cpp)
 target_link_libraries(wk_bench PRIVATE windowkiln)
+add_executable(wk_sort_budget tools/sort_budget.cpp)
+target_link_libraries(wk_sort_budget PRIVATE windowkiln)
 
 if(BUILD_TESTING)
     add_executable(wk_tests tests/main.cpp)

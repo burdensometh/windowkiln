@@ -29,22 +29,26 @@ The complete WKCB1 byte stream determines the input SHA-256. Physically differen
 
 The comparator SHA-256 covers the ASCII string `WK.order.1:<partition_slot>:<order_slot>:<direction>:<nulls>`. Slots are zero-based positions in the deduplicated scan projection. Direction is 0 for ascending and 1 for descending. NULL placement is 0 for FIRST and 1 for LAST. The scan projection gathers the partition and order columns first, then projection columns, then value-taking function inputs. Each first occurrence takes the next position.
 
-## WKR1, WKO1, and WKOUT1 paged files
+## WKR1, WKO1, WKOUT1, and WKP1 paged files
 
-The same 168-byte header and 40-byte page index entries serve four page roles.
+The same 168-byte header and 40-byte page index entries serve six page roles.
 
 | Role | Tag | Contents |
 | ---: | --- | --- |
-| 1 | WKR1 | One initial or merged ordered run |
+| 1 | WKR1 | One initial ordered run: ordinal plus the full projected payload |
 | 2 | WKO1 | All ordered rows in the job |
 | 3 | WKO1 | Ordered partition catalog |
 | 4 | WKOUT1 | One result segment |
+| 5 | WKR1 | One narrow merge run: ordinal plus the two sort keys only |
+| 6 | WKP1 | Temporary ordinal-addressable projected payload staging |
 
 The paged header stores input, specification, and comparator SHA-256 at 16, 48, and 80. It then stores file ordinal (u64 at 112), generation (u64 at 120), field count (u32 at 128), page row capacity (u32 at 132), logical row count (u64 at 136), page count (u64 at 144), index byte offset (u64 at 152), role (u32 at 160), and header CRC (u32 at 164).
 
 Page payloads start at byte 168. They are contiguous. An index entry holds first physical row (u64 at 0), absolute payload offset (u64 at 8), payload length (u64 at 16), physical row count (u32 at 24), payload CRC (u32 at 28), reserved bytes (32–35), and index entry CRC (u32 at 36). All pages except the last contain exactly the page row capacity. Empty files have no pages and their index starts at 168. The index has one entry per page, in order, and ends at EOF.
 
 WKR1 and the ordered WKO1 store one required u64 row ordinal vector followed by the deduplicated projected int64 vectors. A nullable vector stores its bitmap and then all values, while a required vector stores only its values. Initial runs use generation 0. Merged runs use the merge round as generation. The ordered file has ordinal 0 and generation 1.
+
+A narrow merge run (role 5) stores exactly the required u64 row ordinal, the partition key, and the order key, with each key's input nullability. A merge pass therefore rewrites 24 bytes per row plus key bitmaps, independent of how many payload columns the projection carries. The projected payload is written once to the role-6 staging store in original row ordinal order, and the final materialization reads each merged key run in key order and fetches its payload by original row ordinal. The staging file is temporary and lives under the run workspace; it is never referenced by a published manifest. Initial runs (role 1) keep the wide layout described above, so an archived WKR1 written before narrow merging remains readable; a role-5 run also retains its WKR1 tag and is traversed by `inspect --run`.
 
 The WKO1 catalog has ordinal 0, generation 1 and capacity 32. Each 32-byte catalog entry holds global first ordered row (u64 at 0), row count (u64 at 8), partition key (int64 at 16), key presence (u8 at 24), and seven zero bytes. Catalog entry position determines partition ordinal. A NULL key has a zero payload. Entries are strictly increasing by key, with NULL first, and span the ordered file exactly.
 

@@ -11,6 +11,9 @@
 namespace {
 using namespace wk;
 
+// Thrown from a durable-event hook to cut a run at a chosen checkpoint.
+struct RunStopped {};
+
 void check(bool condition, std::string_view what) {
     if (!condition) {
         throw std::runtime_error(std::string(what));
@@ -536,6 +539,135 @@ void checksum_and_empty() {
     verify_oracle(empty_job, options, {});
 }
 
+// A wide projection with a deliberately small budget forces several merge rounds.
+// Every merge output must carry only the narrow key run, so merge staging bytes stay
+// well below the wide-run volume the baseline rewrote per pass.
+void narrow_merge_staging() {
+    TestDirectory temp;
+    constexpr std::size_t payload_columns = 32;
+    Schema wide;
+    wide.push_back({"p"});
+    wide.push_back({"k"});
+    for (std::size_t column = 0; column < payload_columns; ++column) {
+        wide.push_back({"v" + std::to_string(column)});
+    }
+    std::string text =
+        "partition=p\norder=k\ndirection=asc\nframe=rows,preceding:2,following:1\nproject=";
+    for (std::size_t column = 0; column < payload_columns; ++column) {
+        if (column != 0) {
+            text += ',';
+        }
+        text += "v" + std::to_string(column);
+    }
+    text +=
+        "\nfunctions=sum:v0:total,count:v1:present,count_all:physical,row_number:rn,"
+        "rank:rk,dense_rank:dk,sum:v31:tail\n";
+    auto spec = parse_spec(text);
+
+    std::mt19937_64 random(4242);
+    std::vector<InputRow> data;
+    for (std::size_t row = 0; row < 900; ++row) {
+        InputRow value{};
+        if (row % 6) {
+            value.p = static_cast<std::int64_t>(random() % 4);
+        }
+        if (row % 13) {
+            value.k = static_cast<std::int64_t>(random() % 64);
+        }
+        value.a = static_cast<std::int64_t>(random() % 1000) - 500;
+        value.b = static_cast<std::int64_t>(random() % 1000) - 500;
+        data.push_back(value);
+    }
+
+    const auto write_wide = [&](const fs::path& path, std::span<const std::size_t> pieces) {
+        BatchWriter writer(path, wide);
+        for (std::size_t first = 0, split = 0; first < data.size(); ++split) {
+            const auto count = std::min(data.size() - first, pieces[split % pieces.size()]);
+            ColumnBatch batch(wide.size(), count, first);
+            for (std::size_t row = 0; row < count; ++row) {
+                const auto& value = data[first + row];
+                batch.column(0).put(row, value.p);
+                batch.column(1).put(row, value.k);
+                for (std::size_t column = 0; column < payload_columns; ++column) {
+                    batch.column(2 + column).put(row, value.a.value_or(0) + static_cast<std::int64_t>(column));
+                }
+            }
+            writer.append(batch);
+            first += count;
+        }
+        writer.finish();
+    };
+
+    constexpr std::size_t first_split[] = {7, 13, 5, 29};
+    constexpr std::size_t second_split[] = {3, 41, 11};
+    const auto input = temp.path / "input";
+    const auto split = temp.path / "split";
+    write_wide(input, first_split);
+    write_wide(split, second_split);
+
+    // A small budget makes each chunk a few dozen rows, forcing at least two rounds.
+    const auto bound = bind_window(wide, spec);
+    const auto sort_plan = plan_sort(bound, 4, 22000, 2);
+    check(sort_plan.initial_chunk_rows < data.size(), "tight plan keeps the input in one chunk");
+
+    RunOptions options;
+    options.page_rows = 4;
+    options.memory_bytes = sort_plan.minimum_bytes;
+    options.fan_in = 2;
+    const auto job = temp.path / "job";
+    const auto report = run_or_resume(input, job, spec, options);
+    check(report.metrics.merge_rounds >= 2, "narrow merge needs at least two rounds");
+    check(report.metrics.peak_memory_bytes <= options.memory_bytes, "narrow merge exceeded its budget");
+    check(report.metrics.initial_run_bytes > 0 && report.metrics.merge_run_bytes > 0 &&
+          report.metrics.gather_rows == data.size(), "narrow run byte accounting");
+
+    // Each merged run carries ordinal plus two keys, not the 34 wide columns.
+    const auto wide_row_bytes =
+        8 * (1 + 2 + payload_columns) + 2 * ((1 + payload_columns + 7) / 8);
+    const auto wide_merge_bytes =
+        static_cast<std::uint64_t>(wide_row_bytes) * data.size() * report.metrics.merge_rounds;
+    check(report.metrics.merge_run_bytes * 2 < wide_merge_bytes,
+          "merge staging not reduced by at least half");
+
+    // The narrow plan and a resident reference agree row for row.
+    const auto reference_job = temp.path / "reference";
+    RunOptions resident;
+    resident.page_rows = 7;
+    run_or_resume(split, reference_job, spec, resident);
+    const auto tight_csv = export_committed(job, temp.path / "tight.csv", options, true);
+    const auto reference_csv = export_committed(reference_job, temp.path / "reference.csv", resident, true);
+    check(tight_csv.rows == data.size() && tight_csv.result_digest == reference_csv.result_digest,
+          "narrow result differs from the resident reference");
+
+    // Different batch divisions of identical rows yield the same payloads and CSV.
+    const auto other_job = temp.path / "other";
+    run_or_resume(split, other_job, spec, options);
+    const auto other_csv = export_committed(other_job, temp.path / "other.csv", options, true);
+    check(other_csv.result_digest == tight_csv.result_digest &&
+          other_csv.rows == tight_csv.rows, "batch split changed the narrow result");
+
+    // A durable initial run archived before ORDERED still traverses the native reader.
+    const auto archived_job = temp.path / "archived";
+    Hooks hooks;
+    auto stop_options = options;
+    stop_options.hooks = &hooks;
+    hooks.event = [](const EventInfo& info) {
+        if (info.event == Event::initial_run_synced) {
+            throw RunStopped{};
+        }
+    };
+    bool stopped = false;
+    try {
+        run_or_resume(split, archived_job, spec, stop_options);
+    } catch (const RunStopped&) {
+        stopped = true;
+    }
+    check(stopped, "archived run fixture did not stop");
+    auto raw = inspect_run(archived_job, sort_directory(archived_job) / "0-0.wkr", options);
+    check(raw.run.rows > 0 && raw.pages.indexed_rows == raw.run.rows,
+          "narrow WKR1 run is not traversable");
+}
+
 } // namespace
 
 int main() {
@@ -544,7 +676,8 @@ int main() {
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
-        std::pair{"checksum_and_empty", &checksum_and_empty}
+        std::pair{"checksum_and_empty", &checksum_and_empty},
+        std::pair{"narrow_merge_staging", &narrow_merge_staging}
     };
     unsigned fail = 0;
     for (const auto& [name, test] : tests) {

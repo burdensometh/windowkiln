@@ -3,6 +3,7 @@
 #include "sort/assembly.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <queue>
 
@@ -19,30 +20,60 @@ std::uint32_t field_count(const BoundWindow& bound) {
     return static_cast<std::uint32_t>(bound.scan_slots.size() + 1);
 }
 
-PageDescriptor order_descriptor(PageRole role, const JobIdentity& identity,
-                                std::uint64_t ordinal, std::uint64_t generation,
-                                const BoundWindow& bound, const SortPlan& plan) {
-    return {role, identity, ordinal, generation, field_count(bound), plan.page_rows};
+PageDescriptor key_descriptor(const JobIdentity& identity, std::uint64_t ordinal,
+                              std::uint64_t generation, const SortPlan& plan) {
+    return {PageRole::key_run, identity, ordinal, generation, 3, plan.page_rows};
 }
 
-OrderKey key_from(VectorPageReader& reader, const BoundWindow& bound, std::uint64_t row) {
+PageDescriptor payload_descriptor(const JobIdentity& identity, std::uint32_t columns,
+                                  const SortPlan& plan) {
+    return {PageRole::payload, identity, 0, 0, columns, plan.page_rows};
+}
+
+std::vector<VectorField> key_layout(const BoundWindow& bound) {
+    return {{ColumnType::uint64, false},
+            {ColumnType::int64, bound.input_schema.at(bound.partition_physical).nullable},
+            {ColumnType::int64, bound.input_schema.at(bound.order_physical).nullable}};
+}
+
+std::vector<VectorField> payload_layout(const BoundWindow& bound) {
+    std::vector<VectorField> result;
+    result.reserve(bound.scan_slots.size());
+    for (const auto slot : bound.scan_slots) {
+        const auto& field = bound.input_schema.at(slot);
+        result.push_back({ColumnType::int64, field.nullable});
+    }
+    return result;
+}
+
+std::uint32_t run_columns(bool narrow, const BoundWindow& bound) {
+    return narrow ? 3 : field_count(bound);
+}
+
+// A narrow run stores exactly the ordinal and the two sort keys. A wide run is the
+// legacy full projected payload; both remain readable through the same role tag.
+bool is_narrow(PageRole role) {
+    return role == PageRole::key_run;
+}
+
+OrderKey key_from(VectorPageReader& reader, bool narrow, const BoundWindow& bound,
+                  std::uint64_t row) {
     reader.seek(row);
     const auto slot = reader.slot(row);
     const auto& layout = reader.layout();
     auto payload = reader.payload();
-    return {layout.get_int64(payload, 1 + bound.partition_slot, slot),
-            layout.get_int64(payload, 1 + bound.order_slot, slot),
+    return {layout.get_int64(payload, narrow ? 1 : 1 + bound.partition_slot, slot),
+            layout.get_int64(payload, narrow ? 2 : 1 + bound.order_slot, slot),
             layout.get_uint64(payload, 0, slot)};
 }
 
-void copy_row(VectorPageReader& reader, std::uint64_t row, VectorPageWriter& writer) {
-    reader.seek(row);
-    const auto slot = reader.slot(row);
-    const auto& source = reader.layout();
-    const auto& output = writer.layout();
-    for (std::size_t field = 0; field < output.fields(); ++field) {
-        output.put(writer.payload(), field, writer.slot(), source.get(reader.payload(), field, slot));
-    }
+void write_key_row(VectorPageWriter& writer, const OrderKey& key) {
+    const auto& layout = writer.layout();
+    auto payload = writer.payload();
+    const auto slot = writer.slot();
+    layout.put(payload, 0, slot, key.ordinal);
+    layout.put(payload, 1, slot, key.partition);
+    layout.put(payload, 2, slot, key.order);
     writer.advance();
 }
 
@@ -104,14 +135,24 @@ public:
         });
     }
 
-    void write(VectorPageWriter& writer) const {
-        const auto& layout = writer.layout();
+    // Writes the stable order key (row ordinal, partition, order) for each sorted row.
+    void write_keys(VectorPageWriter& writer) const {
+        const auto partitions = columns_.column(bound_.partition_slot).view();
+        const auto orders = columns_.column(bound_.order_slot).view();
         for (const auto row : indexes_) {
+            write_key_row(writer, {partitions.value(row), orders.value(row), columns_.ordinal(row)});
+        }
+    }
+
+    // Writes the projected payload in original row ordinal order so it can be
+    // addressed by ordinal after the keys are merged.
+    void write_payload(VectorPageWriter& writer) const {
+        const auto& layout = writer.layout();
+        for (std::size_t row = 0; row < columns_.rows(); ++row) {
             auto payload = writer.payload();
             const auto slot = writer.slot();
-            layout.put(payload, 0, slot, columns_.ordinal(row));
             for (std::size_t field = 0; field < columns_.columns(); ++field) {
-                layout.put(payload, field + 1, slot, columns_.column(field).view().value(row));
+                layout.put(payload, field, slot, columns_.column(field).view().value(row));
             }
             writer.advance();
         }
@@ -135,9 +176,42 @@ private:
     const BoundWindow& bound_;
 };
 
+// Reads projected payload rows back by original row ordinal. The store is written
+// once in ordinal order; a merged key run is sorted by key, so recovery jumps around
+// it. Keeping the payload out of the merge passes is what makes merging narrow.
+class PayloadStore {
+public:
+    PayloadStore(const fs::path& path, const JobIdentity& identity, const BoundWindow& bound,
+                 std::uint64_t rows, const SortPlan& plan, Budget& budget, const Hooks* hooks,
+                 Metrics& metrics)
+        : reader_(path, PageRole::payload, identity, payload_layout(bound), budget, hooks,
+                  &metrics, plan.page_rows),
+          rows_(rows) {
+        if (reader_.descriptor().rows != rows) {
+            throw FormatError("payload staging store row count changed");
+        }
+    }
+
+    std::size_t fields() const noexcept { return reader_.layout().fields(); }
+    // Positions the store's page window on one original row ordinal.
+    std::size_t slot(std::uint64_t ordinal) {
+        if (ordinal >= rows_) {
+            throw FormatError("payload recovery requested an ordinal outside the store");
+        }
+        reader_.seek(ordinal);
+        return reader_.slot(ordinal);
+    }
+    Cell value(std::size_t field, std::size_t slot) const {
+        return reader_.layout().get_int64(reader_.payload(), field, slot);
+    }
+
+private:
+    VectorPageReader reader_;
+    std::uint64_t rows_;
+};
+
 std::uint32_t chunk_capacity(std::size_t slots, std::size_t work, std::size_t transfer,
-                             std::size_t available,
-                             std::size_t extra) {
+                             std::size_t available, std::size_t extra) {
     const auto reserved = work + transfer + slots * (sizeof(ColumnVector) + 1) + extra;
     if (reserved >= available) {
         return 0;
@@ -148,28 +222,34 @@ std::uint32_t chunk_capacity(std::size_t slots, std::size_t work, std::size_t tr
     return static_cast<std::uint32_t>(std::min<std::size_t>(rows, 1u << 20));
 }
 
-RunDescriptor flush_run(const fs::path& directory, SortChunk& chunk, const BoundWindow& bound,
-                        const JobIdentity& identity, const SortPlan& plan, Budget& budget,
-                        Metrics& metrics, const Hooks* hooks) {
+RunDescriptor flush_run(const fs::path& directory, SortChunk& chunk, VectorPageWriter& payload,
+                        const BoundWindow& bound, const JobIdentity& identity, const SortPlan& plan,
+                        Budget& budget, Metrics& metrics, const Hooks* hooks) {
     const auto ordinal = metrics.initial_runs;
     const auto path = run_path(directory, 0, ordinal);
-    const auto fields = order_fields(bound);
-    VectorPageWriter writer(path, order_descriptor(PageRole::run, identity, ordinal, 0, bound, plan),
-                            fields, budget, metrics);
+    const auto fields = key_layout(bound);
+    VectorPageWriter writer(path, key_descriptor(identity, ordinal, 0, plan), fields, budget,
+                            metrics);
     chunk.sort(metrics);
-    chunk.write(writer);
+    chunk.write_keys(writer);
     writer.finish();
+    chunk.write_payload(payload);
     sync_directory(directory);
+    metrics.initial_run_bytes = checked_add(metrics.initial_run_bytes, fs::file_size(path));
     ++metrics.initial_runs;
     fire(hooks, Event::initial_run_synced, path, ordinal, 0);
-    return {0, ordinal, writer.descriptor().rows};
+    return {0, ordinal, chunk.size()};
 }
 
 RunDescriptor open_run(const fs::path& directory, std::uint64_t round, std::uint64_t ordinal,
                        const BoundWindow& bound, const JobIdentity& identity,
                        const Hooks* hooks, Metrics& metrics) {
-    PageReader reader(run_path(directory, round, ordinal), PageRole::run, identity, hooks, &metrics);
-    require_descriptor(reader.descriptor(), ordinal, round, field_count(bound));
+    const auto path = run_path(directory, round, ordinal);
+    const auto header = read_page_header(path);
+    const bool narrow = is_narrow(header.role);
+    const auto fields = narrow ? key_layout(bound) : order_fields(bound);
+    PageReader reader(path, header.role, identity, hooks, &metrics);
+    require_descriptor(reader.descriptor(), ordinal, round, run_columns(narrow, bound));
     if (reader.descriptor().rows == 0) {
         throw FormatError("unexpected empty sort run");
     }
@@ -188,8 +268,9 @@ void fill_chunk(SortChunk& chunk, ProjectedScan& scan, std::uint32_t page_rows) 
 }
 
 std::uint64_t make_runs(ProjectedScan& scan, const fs::path& directory, const BoundWindow& bound,
-                        const JobIdentity& identity, const SortPlan& plan, std::uint64_t expected_rows,
-                        Budget& budget, Metrics& metrics, const Hooks* hooks) {
+                        const JobIdentity& identity, const SortPlan& plan,
+                        std::uint64_t expected_rows, Budget& budget, Metrics& metrics,
+                        const Hooks* hooks, VectorPageWriter& payload) {
     const auto capacity = plan.initial_chunk_rows;
     if (capacity == 0) {
         throw BudgetError("budget cannot fit an initial sort page and scan row");
@@ -198,7 +279,7 @@ std::uint64_t make_runs(ProjectedScan& scan, const fs::path& directory, const Bo
         const auto rows = std::min<std::uint64_t>(capacity, expected_rows - scan.position());
         SortChunk chunk(static_cast<std::uint32_t>(rows), scan.position(), bound, budget);
         fill_chunk(chunk, scan, plan.page_rows);
-        flush_run(directory, chunk, bound, identity, plan, budget, metrics, hooks);
+        flush_run(directory, chunk, payload, bound, identity, plan, budget, metrics, hooks);
     }
     scan.require_end();
     return metrics.initial_runs;
@@ -210,28 +291,31 @@ struct MergeHead {
     std::size_t source;
 };
 
-void materialize(const fs::path& run_dir, const RunDescriptor& run,
-                 const OrderedFiles& paths, const BoundWindow& bound, const JobIdentity& identity,
+void materialize(const fs::path& run_dir, const RunDescriptor& run, const OrderedFiles& paths,
+                 const fs::path& store_path, const BoundWindow& bound, const JobIdentity& identity,
                  const SortPlan& plan, Budget& budget, Metrics& metrics, const Hooks* hooks) {
-    const auto fields = order_fields(bound);
-    VectorPageReader reader(run_path(run_dir, run.generation, run.ordinal), PageRole::run,
+    const auto fields = key_layout(bound);
+    VectorPageReader reader(run_path(run_dir, run.generation, run.ordinal), PageRole::key_run,
                             identity, fields, budget, hooks, &metrics, plan.page_rows);
-    require_descriptor(reader.descriptor(), run.ordinal, run.generation, field_count(bound));
+    require_descriptor(reader.descriptor(), run.ordinal, run.generation,
+                       static_cast<std::uint32_t>(fields.size()));
     if (reader.descriptor().rows != run.rows) {
         throw FormatError("final sort run row count changed");
     }
+    PayloadStore store(store_path, identity, bound, run.rows, plan, budget, hooks, metrics);
     OrderedAssembler writer(paths, identity, bound, plan, budget, metrics);
     std::array<Cell, max_columns> values{};
-    auto cells = std::span(values).first(bound.scan_slots.size());
     for (std::uint64_t row = 0; row < run.rows; ++row) {
-        const auto key = key_from(reader, bound, row);
-        const auto slot = reader.slot(row);
+        const auto key = key_from(reader, true, bound, row);
+        const auto slot = store.slot(key.ordinal);
+        auto cells = std::span(values).first(store.fields());
         for (std::size_t field = 0; field < cells.size(); ++field) {
-            cells[field] = reader.layout().get_int64(reader.payload(), field + 1, slot);
+            cells[field] = store.value(field, slot);
         }
         writer.append(key, cells);
     }
     writer.finish();
+    metrics.gather_rows = checked_add(metrics.gather_rows, run.rows);
 }
 
 void materialize_resident(ProjectedScan& scan, const OrderedFiles& paths, const BoundWindow& bound,
@@ -285,6 +369,10 @@ std::vector<VectorField> order_fields(const BoundWindow& bound) {
     return result;
 }
 
+std::vector<VectorField> key_fields(const BoundWindow& bound) {
+    return key_layout(bound);
+}
+
 std::vector<VectorField> result_fields(const BoundWindow& bound) {
     std::vector<VectorField> result;
     result.reserve(bound.output_schema.size());
@@ -300,34 +388,46 @@ SortPlan plan_sort(const BoundWindow& bound, std::uint32_t page_rows, std::size_
         (requested_fan_in != 0 && (requested_fan_in < 2 || requested_fan_in > max_fan_in))) {
         throw std::invalid_argument("page rows must be 1..4096 and fan-in 2..32 (or auto)");
     }
+    const auto keys = key_layout(bound);
+    const auto payload = payload_layout(bound);
     const auto ordered = order_fields(bound);
     const auto results = result_fields(bound);
-    const auto work = page_work(ordered, page_rows);
+    const auto key_work = page_work(keys, page_rows);
+    const auto payload_work = page_work(payload, page_rows);
+    const auto wide_work = page_work(ordered, page_rows);
     const auto catalog = catalog_page_rows * catalog_entry_bytes;
     const auto transfer = input_transfer(bound.scan_slots.size(), page_rows);
     const auto scan_layout = bound.scan_slots.size() * (sizeof(ColumnVector) + 10);
-    const auto sort_min = work + transfer + scan_layout + sizeof(std::uint32_t);
+    // An initial run holds one key-run page and one payload-store page at once.
+    const auto sort_min = key_work + payload_work + transfer + scan_layout +
+                          sizeof(std::uint32_t);
     const auto scratch = std::max(40 * bound.calls.size(), 41 * results.size() + 1);
-    const auto evaluation = work + page_work(results, page_rows) + catalog + scratch;
-    const auto minimum = fixed_workspace_bytes + std::max({3 * work, 2 * work + catalog,
-                                                            sort_min, evaluation});
+    const auto evaluation = wide_work + page_work(results, page_rows) + catalog + scratch;
+    const auto slots = bound.scan_slots.size();
+    // A merge keeps fan_in narrow source pages and one narrow output page.
+    const auto merge_floor = 3 * key_work;
+    // Materializing a narrow run needs one wide ordered page, one key page, one
+    // payload-store page and the partition catalog.
+    const auto materialize_floor = wide_work + key_work + payload_work + catalog + 256;
+    const auto minimum = fixed_workspace_bytes + std::max({merge_floor, 2 * wide_work + catalog,
+                                                            sort_min, evaluation,
+                                                            materialize_floor});
     if (memory_bytes < minimum) {
         throw BudgetError("memory plan needs at least " + std::to_string(minimum) +
                           " bytes for page-rows=" + std::to_string(page_rows) +
                           ", supplied " + std::to_string(memory_bytes));
     }
     const auto available = memory_bytes - fixed_workspace_bytes;
-    const auto available_fan_in = available / work - 1;
+    const auto available_fan_in = available / key_work - 1;
     const auto fan_in = requested_fan_in ? requested_fan_in
                                          : std::min<std::size_t>(available_fan_in, max_fan_in);
     if (fan_in > available_fan_in) {
         throw BudgetError("requested fan-in exceeds the merge working set in memory budget");
     }
-    const auto slots = bound.scan_slots.size();
-    const auto chunk = chunk_capacity(slots, work, transfer, available, 0);
-    const auto resident = chunk_capacity(slots, work, transfer, available, catalog);
+    const auto chunk = chunk_capacity(slots, key_work + payload_work, transfer, available, 0);
+    const auto resident = chunk_capacity(slots, wide_work, transfer, available, catalog);
     return {page_rows, static_cast<std::uint32_t>(fan_in), minimum,
-            fixed_workspace_bytes + (fan_in + 1) * work, fixed_workspace_bytes + evaluation,
+            fixed_workspace_bytes + (fan_in + 1) * key_work, fixed_workspace_bytes + evaluation,
             chunk, resident};
 }
 
@@ -340,7 +440,7 @@ RunDescriptor merge_runs(const fs::path& directory, std::span<const RunDescripto
     }
     const auto source_generation = sources.front().generation;
     const auto generation = checked_add(source_generation, 1);
-    const auto fields = order_fields(bound);
+    const auto fields = key_layout(bound);
     std::pmr::vector<VectorPageReader> readers(&budget);
     readers.reserve(sources.size());
     const RowLess less(bound, &metrics);
@@ -358,19 +458,24 @@ RunDescriptor merge_runs(const fs::path& directory, std::span<const RunDescripto
         if (source.generation != source_generation || source.rows == 0) {
             throw FormatError("merge source run generation or extent mismatch");
         }
-        auto& reader = readers.emplace_back(run_path(directory, source.generation, source.ordinal),
-                                            PageRole::run, identity, fields, budget, hooks, &metrics,
-                                            plan.page_rows);
-        require_descriptor(reader.descriptor(), source.ordinal, source.generation, field_count(bound));
+        const auto path = run_path(directory, source.generation, source.ordinal);
+        const auto header = read_page_header(path);
+        if (!is_narrow(header.role)) {
+            throw FormatError("merge source is not a narrow key run");
+        }
+        auto& reader = readers.emplace_back(path, PageRole::key_run, identity, fields, budget,
+                                            hooks, &metrics, plan.page_rows);
+        require_descriptor(reader.descriptor(), source.ordinal, source.generation,
+                           static_cast<std::uint32_t>(fields.size()));
         if (source.rows != reader.descriptor().rows) {
             throw FormatError("merge source run row count mismatch");
         }
         expected = checked_add(expected, source.rows);
-        heap.push({key_from(reader, bound, 0), 0, index});
+        heap.push({key_from(reader, true, bound, 0), 0, index});
     }
-    VectorPageWriter writer(run_path(directory, generation, ordinal),
-                            order_descriptor(PageRole::run, identity, ordinal, generation, bound, plan),
-                            fields, budget, metrics);
+    const auto output_path = run_path(directory, generation, ordinal);
+    VectorPageWriter writer(output_path, key_descriptor(identity, ordinal, generation, plan), fields,
+                            budget, metrics);
     std::optional<OrderKey> previous;
     while (!heap.empty()) {
         auto head = heap.top();
@@ -379,16 +484,18 @@ RunDescriptor merge_runs(const fs::path& directory, std::span<const RunDescripto
             throw FormatError("merge source violates the stable total order");
         }
         previous = head.key;
+        write_key_row(writer, head.key);
         auto& reader = readers[head.source];
-        copy_row(reader, head.row, writer);
         ++head.row;
         if (head.row < sources[head.source].rows) {
-            head.key = key_from(reader, bound, head.row);
+            head.key = key_from(reader, true, bound, head.row);
             heap.push(head);
         }
     }
     writer.finish();
     sync_directory(directory);
+    metrics.merge_run_bytes = checked_add(metrics.merge_run_bytes, fs::file_size(output_path));
+    metrics.merge_rows = checked_add(metrics.merge_rows, expected);
     ++metrics.merged_runs;
     if (expected != writer.descriptor().rows) {
         throw FormatError("merge lost input rows");
@@ -422,8 +529,21 @@ OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_d
     } else {
         const auto directory = sort_directory(job_directory);
         fs::create_directory(directory);
-        auto count = make_runs(scan, directory, bound, identity, plan, expected_rows, budget,
-                               metrics, hooks);
+        const auto payload = payload_layout(bound);
+        const auto store = directory / "payload.wkp";
+        std::uint64_t count = 0;
+        {
+            // The staging writer is retired before materialization so its page buffer
+            // does not compete with the ordered assembler for the memory budget.
+            VectorPageWriter staged(store,
+                                    payload_descriptor(identity,
+                                                       static_cast<std::uint32_t>(payload.size()),
+                                                       plan),
+                                    payload, budget, metrics);
+            count = make_runs(scan, directory, bound, identity, plan, expected_rows, budget,
+                              metrics, hooks, staged);
+            staged.finish();
+        }
         while (count > 1) {
             std::uint64_t next = 0;
             for (std::uint64_t offset = 0; offset < count; ++next) {
@@ -444,8 +564,10 @@ OrderedFiles order_partition_stream(const fs::path& input, const fs::path& job_d
             ++metrics.merge_rounds;
         }
         const auto final_run = open_run(directory, round, 0, bound, identity, hooks, metrics);
-        materialize(directory, final_run, files, bound, identity, plan, budget, metrics, hooks);
+        materialize(directory, final_run, files, store, bound, identity, plan, budget, metrics,
+                    hooks);
         erase_run(directory, final_run.generation, final_run.ordinal, metrics);
+        erase_file(store, &metrics);
         fs::remove(directory);
     }
     sync_directory(job_directory);
@@ -472,7 +594,7 @@ OrderedReader::OrderedReader(const fs::path& path, const BoundWindow& bound,
 }
 
 OrderKey OrderedReader::key(std::uint64_t row) {
-    return key_from(rows_, bound_, row);
+    return key_from(rows_, false, bound_, row);
 }
 
 Cell OrderedReader::cell(std::uint64_t row, std::size_t slot) {

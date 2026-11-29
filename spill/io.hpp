@@ -75,6 +75,14 @@ struct Metrics {
     std::uint64_t read_retries = 0;
     std::uint64_t bytes_read = 0;
     std::uint64_t bytes_written = 0;
+    // Temporary sort bytes written, split by initial key runs and merge output runs.
+    // Merge runs carry only the stable order key and the original row ordinal, so the
+    // merge phase stops rewriting the projected payload.
+    std::uint64_t initial_run_bytes = 0;
+    std::uint64_t merge_run_bytes = 0;
+    std::uint64_t merge_rows = 0;
+    // Ordered rows whose payload was restored by original row ordinal.
+    std::uint64_t gather_rows = 0;
     std::uint64_t temporary_bytes = 0;
     std::uint64_t peak_temporary_bytes = 0;
     std::uint64_t order_ns = 0;

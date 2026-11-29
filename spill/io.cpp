@@ -79,6 +79,10 @@ std::string metrics_json(const Metrics& m) {
         << ",\"read_retries\":" << m.read_retries
         << ",\"bytes_read\":" << m.bytes_read
         << ",\"bytes_written\":" << m.bytes_written
+        << ",\"initial_run_bytes\":" << m.initial_run_bytes
+        << ",\"merge_run_bytes\":" << m.merge_run_bytes
+        << ",\"merge_rows\":" << m.merge_rows
+        << ",\"gather_rows\":" << m.gather_rows
         << ",\"temporary_bytes\":" << m.temporary_bytes
         << ",\"peak_temporary_bytes\":" << m.peak_temporary_bytes
         << ",\"order_ns\":" << m.order_ns

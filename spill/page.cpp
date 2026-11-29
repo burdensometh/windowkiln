@@ -9,10 +9,12 @@ constexpr std::size_t max_page_columns = 2 * max_columns + 8;
 
 Tag role_tag(PageRole role) {
     switch (role) {
-    case PageRole::run: return tag("WKR1");
+    case PageRole::run:
+    case PageRole::key_run: return tag("WKR1");
     case PageRole::ordered:
     case PageRole::catalog: return tag("WKO1");
     case PageRole::result: return tag("WKOUT1");
+    case PageRole::payload: return tag("WKP1");
     }
     throw std::logic_error("unknown page role");
 }
@@ -213,6 +215,37 @@ void require_descriptor(const PageDescriptor& descriptor, std::uint64_t ordinal,
         descriptor.columns != columns) {
         throw FormatError("paged-file source ordinal, generation or column count mismatch");
     }
+}
+
+PageHeaderInfo read_page_header(const fs::path& path) {
+    std::array<Byte, paged_header_bytes> bytes{};
+    {
+        File file(path, File::Mode::read);
+        file.read_exact(0, bytes);
+    }
+    const auto role = static_cast<PageRole>(load_le<std::uint32_t>(bytes, 160));
+    switch (role) {
+    case PageRole::run:
+    case PageRole::key_run:
+        check_common(bytes, {tag("WKR1"), paged_header_bytes});
+        break;
+    case PageRole::ordered:
+    case PageRole::catalog:
+        check_common(bytes, {tag("WKO1"), paged_header_bytes});
+        break;
+    case PageRole::result:
+        check_common(bytes, {tag("WKOUT1"), paged_header_bytes});
+        break;
+    case PageRole::payload:
+        check_common(bytes, {tag("WKP1"), paged_header_bytes});
+        break;
+    default:
+        throw FormatError(path.string() + ": unknown paged-file role");
+    }
+    require_crc(bytes, "paged-file header");
+    return {role, load_le<std::uint64_t>(bytes, 112), load_le<std::uint64_t>(bytes, 120),
+            load_le<std::uint32_t>(bytes, 128), load_le<std::uint32_t>(bytes, 132),
+            load_le<std::uint64_t>(bytes, 136)};
 }
 
 } // namespace wk
