@@ -114,14 +114,15 @@ bool takes_source(Function function) {
     return function == Function::sum || function == Function::count;
 }
 
-FunctionSpec parse_call(std::string_view value) {
+FunctionSpec parse_call(std::string_view value, bool bind_by_id) {
     Tokens tokens(value, ':');
     auto name = tokens.next().value();
     auto function = parse_function(name);
     auto source = takes_source(function) ? tokens.next() : std::optional<std::string_view>{""};
     auto alias = tokens.next();
     if (!source || !alias || tokens.next() || !is_identifier(*alias) ||
-        (takes_source(function) && !is_identifier(*source))) {
+        (takes_source(function) &&
+         (bind_by_id ? !is_field_id(*source) : !is_identifier(*source)))) {
         bad("invalid arguments for " + std::string(name));
     }
     return {function, std::string(*source), std::string(*alias)};
@@ -169,6 +170,19 @@ std::uint16_t lookup(const Schema& schema, std::string_view name) {
         }
     }
     bad("column does not exist: " + std::string(name));
+}
+
+std::uint16_t lookup_id(const Schema& schema, std::uint64_t id) {
+    for (std::size_t slot = 0; slot < schema.size(); ++slot) {
+        if (schema[slot].id == id) {
+            return static_cast<std::uint16_t>(slot);
+        }
+    }
+    bad("column id does not exist: " + std::to_string(id));
+}
+
+std::uint16_t resolve(const Schema& schema, const WindowSpec& spec, std::string_view reference) {
+    return spec.bind_by_id ? lookup_id(schema, parse_field_id(reference)) : lookup(schema, reference);
 }
 
 std::uint16_t scan_slot(BoundWindow& bound, std::uint16_t physical) {
@@ -230,7 +244,29 @@ WindowSpec parse_spec(std::string_view text) {
     if (text.size() > max_spec_bytes) {
         bad("text exceeds the v1 size limit");
     }
+    // Resolve the binding mode before any reference is grammar-checked, so key order
+    // in the file cannot make a valid id reference look like an invalid name.
+    bool bind_by_id = false;
+    for (std::size_t cursor = 0; cursor < text.size();) {
+        auto end = text.find('\n', cursor);
+        auto line = trim(text.substr(cursor, end == text.npos ? std::string_view::npos
+                                                                : end - cursor));
+        cursor = end == text.npos ? text.size() : end + 1;
+        if (line.empty() || line.starts_with('#')) {
+            continue;
+        }
+        const auto equals = line.find('=');
+        if (equals != line.npos && trim(line.substr(0, equals)) == "binding") {
+            const auto value = trim(line.substr(equals + 1));
+            if (value == "id") {
+                bind_by_id = true;
+            } else if (value != "name") {
+                bad("binding must be name or id");
+            }
+        }
+    }
     WindowSpec spec;
+    spec.bind_by_id = bind_by_id;
     std::unordered_set<std::string_view> seen;
     Tokens lines(text, '\n');
     while (const auto token = lines.next()) {
@@ -247,7 +283,11 @@ WindowSpec parse_spec(std::string_view text) {
         if (!seen.insert(key).second) {
             bad("duplicate key " + std::string(key));
         }
-        if (key == "partition") {
+        if (key == "binding") {
+            if (value != "name" && value != "id") {
+                bad("binding must be name or id");
+            }
+        } else if (key == "partition") {
             spec.partition = value;
         } else if (key == "order") {
             spec.order = value;
@@ -261,7 +301,8 @@ WindowSpec parse_spec(std::string_view text) {
             if (!value.empty()) {
                 Tokens entries(value, ',');
                 while (auto project = entries.next()) {
-                    if (!is_identifier(*project) || spec.project.size() == max_columns) {
+                    if ((bind_by_id ? !is_field_id(*project) : !is_identifier(*project)) ||
+                        spec.project.size() == max_columns) {
                         bad("invalid projection column or too many columns");
                     }
                     spec.project.emplace_back(*project);
@@ -273,14 +314,17 @@ WindowSpec parse_spec(std::string_view text) {
                 if (spec.functions.size() == max_calls) {
                     bad("too many functions");
                 }
-                spec.functions.push_back(parse_call(*function));
+                spec.functions.push_back(parse_call(*function, bind_by_id));
             }
         } else {
             bad("unknown key or value: " + std::string(key));
         }
     }
     if (!seen.contains("partition") || !seen.contains("order") || !seen.contains("frame") ||
-        !seen.contains("functions") || !is_identifier(spec.partition) || !is_identifier(spec.order)) {
+        !seen.contains("functions") ||
+        (bind_by_id
+             ? (!is_field_id(spec.partition) || !is_field_id(spec.order))
+             : (!is_identifier(spec.partition) || !is_identifier(spec.order)))) {
         bad("partition, order, frame and functions are required");
     }
     return spec;
@@ -307,11 +351,22 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
         (spec.nulls != NullOrder::first && spec.nulls != NullOrder::last)) {
         bad("invalid sort direction or NULL placement");
     }
+    const bool identified = schema.front().id != 0;
+    if (spec.bind_by_id && !identified) {
+        bad("id binding requires a WKCB2 input with stable column ids");
+    }
+    if (!spec.bind_by_id && identified) {
+        bad("name binding requires a WKCB1 input without column ids");
+    }
     BoundWindow bound{};
     bound.spec = std::move(spec);
     bound.input_schema = schema;
-    bound.partition_physical = lookup(schema, bound.spec.partition);
-    bound.order_physical = lookup(schema, bound.spec.order);
+    bound.partition_physical = resolve(schema, bound.spec, bound.spec.partition);
+    bound.order_physical = resolve(schema, bound.spec, bound.spec.order);
+    if (identified) {
+        bound.partition_id = schema[bound.partition_physical].id;
+        bound.order_id = schema[bound.order_physical].id;
+    }
     bound.partition_slot = scan_slot(bound, bound.partition_physical);
     bound.order_slot = scan_slot(bound, bound.order_physical);
     bound.output_schema = receipt_schema(schema, bound);
@@ -324,7 +379,7 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
         if (!names.insert(name).second) {
             bad("duplicate output name " + name);
         }
-        const auto physical = lookup(schema, name);
+        const auto physical = resolve(schema, bound.spec, name);
         bound.project_slots.push_back(scan_slot(bound, physical));
         bound.output_schema.push_back(schema[physical]);
     }
@@ -335,7 +390,7 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
         }
         std::uint16_t slot = 0;
         if (takes_source(call.function)) {
-            slot = scan_slot(bound, lookup(schema, call.source));
+            slot = scan_slot(bound, resolve(schema, bound.spec, call.source));
         } else if (!call.source.empty()) {
             bad("unexpected source column for " + call.alias);
         }
@@ -346,9 +401,15 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
     }
     bound.digest = sha256(encode_bound_spec(bound));
     std::ostringstream comparator;
-    comparator << "WK.order.1:" << bound.partition_slot << ':' << bound.order_slot << ':'
-               << static_cast<unsigned>(bound.spec.direction) << ':'
-               << static_cast<unsigned>(bound.spec.nulls);
+    if (bound.spec.bind_by_id) {
+        comparator << "WK.order.2:" << bound.partition_id << ':' << bound.order_id << ':'
+                   << static_cast<unsigned>(bound.spec.direction) << ':'
+                   << static_cast<unsigned>(bound.spec.nulls);
+    } else {
+        comparator << "WK.order.1:" << bound.partition_slot << ':' << bound.order_slot << ':'
+                   << static_cast<unsigned>(bound.spec.direction) << ':'
+                   << static_cast<unsigned>(bound.spec.nulls);
+    }
     bound.comparator = sha256(comparator.str());
     return bound;
 }
@@ -356,13 +417,22 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
 std::string encode_bound_spec(const BoundWindow& bound) {
     const auto& spec = bound.spec;
     std::ostringstream out;
-    out << "WKB1\nschema=";
+    const bool id_binding = spec.bind_by_id;
+    out << (id_binding ? "WKB2" : "WKB1") << "\nschema=";
     const char* separator = "";
     for (const auto& field : bound.input_schema) {
-        out << separator << field.name << ':' << (field.nullable ? "nullable" : "required");
+        out << separator << field.name;
+        if (id_binding) {
+            out << '#' << field.id;
+        }
+        out << ':' << (field.nullable ? "nullable" : "required");
         separator = ",";
     }
-    out << "\npartition=" << spec.partition << "\norder=" << spec.order
+    out << '\n';
+    if (id_binding) {
+        out << "binding=id\n";
+    }
+    out << "partition=" << spec.partition << "\norder=" << spec.order
         << "\ndirection=" << (spec.direction == Direction::ascending ? "asc" : "desc") << '\n';
     if (spec.nulls == NullOrder::first) {
         out << "nulls=first\n";
@@ -389,28 +459,69 @@ std::string encode_bound_spec(const BoundWindow& bound) {
 }
 
 BoundWindow decode_bound_spec(std::string_view text) {
-    constexpr std::string_view header = "WKB1\nschema=";
-    if (!text.starts_with(header) || text.size() > max_spec_bytes) {
-        throw FormatError("invalid WKB1 bound specification");
+    if (text.size() > max_spec_bytes) {
+        throw FormatError("invalid bound specification");
     }
+    const bool v2 = text.starts_with("WKB2\n");
+    if (!v2 && !text.starts_with("WKB1\n")) {
+        throw FormatError("invalid WKB bound specification");
+    }
+    const std::string_view header = v2 ? "WKB2\nschema=" : "WKB1\nschema=";
     text.remove_prefix(header.size());
     auto line_end = text.find('\n');
     if (line_end == text.npos) {
-        throw FormatError("incomplete WKB1 schema");
+        throw FormatError("incomplete WKB schema");
     }
     Tokens tokens(text.substr(0, line_end), ',');
     Schema schema;
     while (auto column = tokens.next()) {
         Tokens fields(*column, ':');
-        const auto name = fields.next();
+        const auto named = fields.next();
         const auto validity = fields.next();
-        if (!name || !validity || fields.next() ||
+        if (!named || !validity || fields.next() ||
             (*validity != "nullable" && *validity != "required") || schema.size() == max_columns) {
-            throw FormatError("invalid WKB1 input column");
+            throw FormatError("invalid WKB input column");
         }
-        schema.push_back({std::string(*name), ColumnType::int64, *validity == "nullable"});
+        std::string name(*named);
+        std::uint64_t id = 0;
+        if (v2) {
+            const auto marker = name.find('#');
+            if (marker == std::string::npos || marker == 0 || marker == name.size() - 1) {
+                throw FormatError("invalid WKB2 input column id");
+            }
+            id = parse_field_id(std::string_view(name).substr(marker + 1));
+            name.resize(marker);
+            if (!is_identifier(name)) {
+                throw FormatError("invalid WKB2 input column name");
+            }
+        }
+        schema.push_back({std::move(name), ColumnType::int64, *validity == "nullable", id});
     }
     return bind_window(schema, parse_spec(text.substr(line_end + 1)));
+}
+
+std::uint64_t parse_field_id(std::string_view text) {
+    if (!is_field_id(text)) {
+        bad("expected a positive column id");
+    }
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value == 0) {
+        bad("expected a positive column id");
+    }
+    return value;
+}
+
+bool is_field_id(std::string_view text) noexcept {
+    if (text.empty() || text.size() > 20) {
+        return false;
+    }
+    for (char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    return text[0] != '0' || text.size() == 1;
 }
 
 } // namespace wk

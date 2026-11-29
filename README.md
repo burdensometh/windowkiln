@@ -35,6 +35,12 @@ functions=sum:amount:total,count:amount:present,count_all:physical,row_number:rn
 
 `partition`, `order`, `frame`, and `functions` are required. Direction defaults to `asc`, and NULL order defaults to `last`. Names are case-sensitive ASCII identifiers of up to 63 bytes. The input schema has 1–64 `int64` columns, each declared nullable or required. `project` selects up to 64 input columns for output. The specification supports at most 64 functions. Projection names, function aliases, and built-in receipt names must be distinct.
 
+### Name and stable-id binding
+
+The default `binding=name` resolves every column reference through the WKCB1 column names. Add `binding=id` to bind through the stable field ids of a WKCB2 input instead; then `partition`, `order`, `project`, and value-taking function sources are decimal column ids, while output aliases stay names. The binding mode must match the input family: id binding requires WKCB2 and name binding requires WKCB1.
+
+With id binding, reordering the physical columns or renaming them does not disturb a new job: the partition key, order key, projected columns and function inputs are still resolved from their declared ids. The comparator identity (`WK.order.2:<partition_id>:<order_id>:...`) is unchanged across such layouts. Each distinct WKCB2 byte stream still hashes to its own input identity, so a reordered or renamed file cannot resume a job created against the original file; opening the original file continues that job's existing prefix in place. Projection output headers carry the current name of the resolved id, so a rename changes the CSV header but not the result values or their ordering.
+
 Partitions sort by key ascending, with a single NULL partition at the front. A partition sorts by its declared direction and NULL placement. Original 64-bit row ordinals break ties. Peer equality uses only the sort key, including two NULL keys. Empty input batches assign no ordinals.
 
 - `ROWS` offsets are partition-relative. The engine computes both logical endpoints in a wide integer and intersects the resulting half-open interval with the partition. An interval entirely outside the partition is empty.
@@ -61,6 +67,7 @@ The metrics include resident rows, run and merge counts, comparator calls, page 
 ```sh
 bash tools/demo.sh build var/demo
 bash tools/verify-v1.sh build var/sample-reopen
+bash tools/verify-v2.sh build var/id-reopen
 build/wk_bench var/bench
 ```
 

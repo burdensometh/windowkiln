@@ -8,21 +8,38 @@ namespace wk {
 namespace {
 
 constexpr std::uint32_t header_bytes = 48;
-constexpr std::size_t field_bytes = 72;
+constexpr std::size_t field_bytes_v1 = 72;
+constexpr std::size_t field_bytes_v2 = 80;
 constexpr std::size_t batch_header_bytes = 32;
 
-const CommonHeader input_header{tag("WKCB1"), header_bytes};
+const CommonHeader input_header_v1{tag("WKCB1"), header_bytes};
+const CommonHeader input_header_v2{tag("WKCB2"), header_bytes};
 
 std::uint64_t column_bytes(std::uint32_t rows) {
     return checked_add(bitmap_bytes(rows), checked_mul(rows, sizeof(std::int64_t)));
 }
 
-std::uint64_t schema_end(std::size_t columns) {
+std::uint64_t schema_end(std::size_t columns, std::size_t field_bytes) {
     return checked_add(header_bytes, checked_mul(columns, field_bytes));
 }
 
-std::array<Byte, field_bytes> encode_field(const Field& field) {
-    std::array<Byte, field_bytes> result{};
+// WKCB2 schema records are 80 bytes. Bytes 0..67 stay byte-identical to the data area of a
+// WKCB1 record (type, flags, name length and the 64-byte name). The stable id occupies
+// 68..75 and an outer CRC covering the whole 80-byte record lands in its final four bytes.
+std::array<Byte, field_bytes_v2> encode_field_v2(const Field& field) {
+    std::array<Byte, field_bytes_v2> result{};
+    result[0] = static_cast<Byte>(field.type);
+    result[1] = static_cast<Byte>(field.nullable);
+    result[2] = static_cast<Byte>(field.name.size());
+    auto name = std::as_bytes(std::span(field.name.data(), field.name.size()));
+    std::copy(name.begin(), name.end(), result.begin() + 4);
+    put_le(result, 68, field.id);
+    seal_crc(result);
+    return result;
+}
+
+std::array<Byte, field_bytes_v1> encode_field_v1(const Field& field) {
+    std::array<Byte, field_bytes_v1> result{};
     result[0] = static_cast<Byte>(field.type);
     result[1] = static_cast<Byte>(field.nullable);
     result[2] = static_cast<Byte>(field.name.size());
@@ -32,7 +49,7 @@ std::array<Byte, field_bytes> encode_field(const Field& field) {
     return result;
 }
 
-Field decode_field(std::span<const Byte> bytes) {
+Field decode_field_v1(std::span<const Byte> bytes) {
     require_crc(bytes, "WKCB1 schema field");
     require_zero(bytes.subspan(3, 1), "WKCB1 schema field");
     auto length = std::to_integer<std::size_t>(bytes[2]);
@@ -40,9 +57,26 @@ Field decode_field(std::span<const Byte> bytes) {
     if (length > max_name_bytes || nullable > 1) {
         throw FormatError("invalid WKCB1 schema field");
     }
-    require_zero(bytes.subspan(4 + length, field_bytes - 8 - length), "WKCB1 schema field");
+    require_zero(bytes.subspan(4 + length, field_bytes_v1 - 8 - length), "WKCB1 schema field");
     const char* name = reinterpret_cast<const char*>(bytes.data() + 4);
     return {{name, length}, static_cast<ColumnType>(bytes[0]), nullable != 0};
+}
+
+Field decode_field_v2(std::span<const Byte> bytes) {
+    require_crc(bytes, "WKCB2 schema field");
+    require_zero(bytes.subspan(3, 1), "WKCB2 schema field");
+    auto length = std::to_integer<std::size_t>(bytes[2]);
+    const auto nullable = std::to_integer<unsigned>(bytes[1]);
+    if (length > max_name_bytes || nullable > 1) {
+        throw FormatError("invalid WKCB2 schema field");
+    }
+    require_zero(bytes.subspan(4 + length, 68 - 4 - length), "WKCB2 schema field");
+    const auto id = load_le<std::uint64_t>(bytes, 68);
+    if (id == 0) {
+        throw FormatError("WKCB2 schema field requires a nonzero id");
+    }
+    const char* name = reinterpret_cast<const char*>(bytes.data() + 4);
+    return {{name, length}, static_cast<ColumnType>(bytes[0]), nullable != 0, id};
 }
 
 std::uint32_t read_crc(const File& file, std::uint64_t offset, std::uint64_t length) {
@@ -62,7 +96,7 @@ void check_unused_bits(std::span<const Byte> bytes, std::uint32_t rows) {
     if (rows % 8 != 0) {
         auto mask = (1u << (rows % 8)) - 1u;
         if ((std::to_integer<unsigned>(bytes.back()) & ~mask) != 0) {
-            throw FormatError("WKCB1 nonzero padding bits in validity");
+            throw FormatError("WKCB nonzero padding bits in validity");
         }
     }
 }
@@ -73,25 +107,29 @@ BatchReader::BatchReader(const fs::path& path, const Hooks* hooks, Metrics* metr
     : file_(path, File::Mode::read, hooks, metrics), file_bytes_(file_.size()) {
     std::array<Byte, header_bytes> bytes{};
     file_.read_exact(0, bytes);
-    check_common(bytes, input_header);
-    require_crc(bytes, "WKCB1 header");
-    require_zero(std::span(bytes).subspan(36, 8), "WKCB1 header");
+    const bool v2 = std::equal(input_header_v2.type.begin(), input_header_v2.type.end(), bytes.begin());
+    const auto field_bytes = v2 ? field_bytes_v2 : field_bytes_v1;
+    check_common(bytes, v2 ? input_header_v2 : input_header_v1);
+    require_crc(bytes, v2 ? "WKCB2 header" : "WKCB1 header");
+    require_zero(std::span(bytes).subspan(36, 8), v2 ? "WKCB2 header" : "WKCB1 header");
     const auto columns = load_le<std::uint32_t>(bytes, 16);
     declared_batches_ = load_le<std::uint64_t>(bytes, 20);
     declared_rows_ = load_le<std::uint64_t>(bytes, 28);
     if (columns == 0 || columns > max_columns) {
-        throw FormatError("invalid WKCB1 column count");
+        throw FormatError("invalid WKCB column count");
     }
-    next_offset_ = schema_end(columns);
+    next_offset_ = schema_end(columns, field_bytes);
     if (next_offset_ > file_bytes_ ||
         declared_batches_ > (file_bytes_ - next_offset_) / batch_header_bytes) {
-        throw FormatError("WKCB1 batch count exceeds input size");
+        throw FormatError("WKCB batch count exceeds input size");
     }
     schema_.reserve(columns);
     for (std::uint32_t index = 0; index < columns; ++index) {
-        std::array<Byte, field_bytes> record{};
-        file_.read_exact(header_bytes + index * field_bytes, record);
-        schema_.push_back(decode_field(record));
+        std::array<Byte, field_bytes_v2> record{};
+        file_.read_exact(header_bytes + index * field_bytes,
+                         std::span(record).first(field_bytes));
+        schema_.push_back(v2 ? decode_field_v2(std::span(record).first(field_bytes))
+                             : decode_field_v1(std::span(record).first(field_bytes)));
     }
     validate_input_schema(schema_);
 }
@@ -99,24 +137,24 @@ BatchReader::BatchReader(const fs::path& path, const Hooks* hooks, Metrics* metr
 std::optional<BatchDescriptor> BatchReader::next(bool verify_payload) {
     if (batch_number_ == declared_batches_) {
         if (next_offset_ != file_bytes_ || next_row_ != declared_rows_) {
-            throw FormatError("WKCB1 final row count or file length differs from header");
+            throw FormatError("WKCB final row count or file length differs from header");
         }
         return std::nullopt;
     }
     std::array<Byte, batch_header_bytes> bytes{};
     file_.read_exact(next_offset_, bytes);
-    require_crc(bytes, "WKCB1 batch header");
+    require_crc(bytes, "WKCB batch header");
     const auto rows = load_le<std::uint32_t>(bytes, 0);
     const auto payload = load_le<std::uint64_t>(bytes, 8);
     const auto begin = checked_add(next_offset_, bytes.size());
-    require_zero(std::span(bytes).subspan(4, 4), "WKCB1 batch header");
-    require_zero(std::span(bytes).subspan(20, 8), "WKCB1 batch header");
+    require_zero(std::span(bytes).subspan(4, 4), "WKCB batch header");
+    require_zero(std::span(bytes).subspan(20, 8), "WKCB batch header");
     if (payload != checked_mul(schema_.size(), column_bytes(rows)) ||
         checked_add(begin, payload) > file_bytes_) {
-        throw FormatError("WKCB1 invalid payload length for batch " + std::to_string(batch_number_));
+        throw FormatError("WKCB invalid payload length for batch " + std::to_string(batch_number_));
     }
     if (verify_payload && read_crc(file_, begin, payload) != load_le<std::uint32_t>(bytes, 16)) {
-        throw FormatError("WKCB1 payload CRC32 mismatch in batch " + std::to_string(batch_number_));
+        throw FormatError("WKCB payload CRC32 mismatch in batch " + std::to_string(batch_number_));
     }
     if (verify_payload && rows != 0) {
         for (std::size_t slot = 0; slot < schema_.size(); ++slot) {
@@ -136,7 +174,7 @@ std::optional<BatchDescriptor> BatchReader::next(bool verify_payload) {
                                         ? (1u << (rows % 8)) - 1u
                                         : 255u;
                     if (std::to_integer<unsigned>(chunk[i]) != expected) {
-                        throw FormatError("WKCB1 NULL or padding error in non-nullable column");
+                        throw FormatError("WKCB NULL or padding error in non-nullable column");
                     }
                 }
                 at += chunk.size();
@@ -147,7 +185,7 @@ std::optional<BatchDescriptor> BatchReader::next(bool verify_payload) {
     next_offset_ = begin + payload;
     next_row_ = checked_add(next_row_, rows);
     if (next_row_ > declared_rows_) {
-        throw FormatError("WKCB1 batch rows exceed declared rows");
+        throw FormatError("WKCB batch rows exceed declared rows");
     }
     ++batch_number_;
     return result;
@@ -180,7 +218,7 @@ ColumnBatch BatchReader::project(const BatchDescriptor& batch, std::uint32_t beg
             if (valid_at(validity, row + bit_shift)) {
                 column.put(row, load_le<std::int64_t>(values, row * sizeof(std::int64_t)));
             } else if (!schema_[slot].nullable) {
-                throw FormatError("WKCB1 NULL in non-nullable column " + schema_[slot].name);
+                throw FormatError("WKCB NULL in non-nullable column " + schema_[slot].name);
             }
         }
     }
@@ -204,9 +242,17 @@ InputDescription BatchReader::describe(const BatchVisitor& visitor) {
 
 BatchWriter::BatchWriter(const fs::path& path, Schema schema)
     : file_((validate_input_schema(schema), path), File::Mode::create), schema_(std::move(schema)),
-      next_offset_(schema_end(schema_.size())) {
+      v2_(schema_.front().id != 0),
+      field_bytes_(v2_ ? field_bytes_v2 : field_bytes_v1),
+      next_offset_(schema_end(schema_.size(), field_bytes_)) {
     for (std::size_t index = 0; index < schema_.size(); ++index) {
-        file_.write_exact(header_bytes + index * field_bytes, encode_field(schema_[index]));
+        if (v2_) {
+            const auto record = encode_field_v2(schema_[index]);
+            file_.write_exact(header_bytes + index * field_bytes_, record);
+        } else {
+            const auto record = encode_field_v1(schema_[index]);
+            file_.write_exact(header_bytes + index * field_bytes_, record);
+        }
     }
 }
 
@@ -253,7 +299,7 @@ void BatchWriter::finish() {
         throw std::logic_error("input writer already finished");
     }
     std::array<Byte, header_bytes> bytes{};
-    put_common(bytes, input_header);
+    put_common(bytes, v2_ ? input_header_v2 : input_header_v1);
     put_le(bytes, 16, static_cast<std::uint32_t>(schema_.size()));
     put_le(bytes, 20, batches_);
     put_le(bytes, 28, rows_);

@@ -144,7 +144,11 @@ void schema_json(const Schema& schema) {
     for (const auto& field : schema) {
         std::cout << separator << "{\"name\":\"" << field.name << "\",\"type\":\""
                   << type_name(field.type) << "\",\"nullable\":"
-                  << (field.nullable ? "true" : "false") << '}';
+                  << (field.nullable ? "true" : "false");
+        if (field.id != 0) {
+            std::cout << ",\"id\":" << field.id;
+        }
+        std::cout << '}';
         separator = ",";
     }
     std::cout << ']';
@@ -247,6 +251,7 @@ void show_bind(const PreparedWindow& prepared, const RunOptions& options) {
     std::cout << "{\"input_sha256\":\"" << hex(input.digest)
               << "\",\"spec_sha256\":\"" << hex(bound.digest)
               << "\",\"comparator_sha256\":\"" << hex(bound.comparator)
+              << "\",\"binding\":\"" << (bound.spec.bind_by_id ? "id" : "name")
               << "\",\"rows\":" << input.rows << ",\"batches\":" << input.batches
               << ",\"empty_batches\":" << input.empty_batches
               << ",\"input_bytes\":" << input.bytes

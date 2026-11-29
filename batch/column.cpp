@@ -42,13 +42,24 @@ void validate_input_schema(const Schema& schema) {
         throw std::invalid_argument("input schema must have between 1 and 64 columns");
     }
     std::unordered_set<std::string_view> names;
+    std::unordered_set<std::uint64_t> ids;
+    bool identified = false;
     for (const auto& field : schema) {
         if (!is_identifier(field.name) || !names.insert(field.name).second) {
             throw std::invalid_argument("invalid or duplicate input column: " + field.name);
         }
         if (field.type != ColumnType::int64) {
-            throw std::invalid_argument("WKCB1 supports int64 input columns");
+            throw std::invalid_argument("WKCB inputs support int64 columns");
         }
+        if (field.id != 0) {
+            identified = true;
+            if (!ids.insert(field.id).second) {
+                throw std::invalid_argument("duplicate stable column id " + std::to_string(field.id));
+            }
+        }
+    }
+    if (identified && ids.size() != schema.size()) {
+        throw std::invalid_argument("WKCB2 requires a nonzero unique id for every column");
     }
 }
 

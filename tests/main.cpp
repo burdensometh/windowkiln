@@ -536,11 +536,215 @@ void checksum_and_empty() {
     verify_oracle(empty_job, options, {});
 }
 
+struct IdLayout {
+    Schema schema;
+    // For every physical slot, the InputRow member it carries.
+    std::array<char, 5> members;
+};
+
+Field field(const std::string& name, std::uint64_t id, bool nullable = true) {
+    return {name, ColumnType::int64, nullable, id};
+}
+
+// Two physically different layouts over the same four stable logical ids:
+// the second reorders the columns and renames every one of them.
+IdLayout id_layout_a() {
+    return {{{field("amount", 100), field("k", 200), field("unused", 300, false),
+              field("p", 400), field("weight", 500)}},
+            {'a', 'k', 'b', 'p', 'w'}};
+}
+
+IdLayout id_layout_b() {
+    return {{{field("region", 400), field("mass", 100), field("load", 500),
+              field("seq", 200), field("reserved", 300, false)}},
+            {'p', 'a', 'w', 'k', 'b'}};
+}
+
+Cell input_member(const InputRow& row, char member) {
+    switch (member) {
+    case 'p': return row.p;
+    case 'k': return row.k;
+    case 'a': return row.a;
+    case 'b': return row.b;
+    case 'w': return row.b;
+    }
+    throw std::logic_error("unknown input member");
+}
+
+WindowSpec id_window() {
+    return parse_spec(
+        "binding=id\n"
+        "partition=400\norder=200\nframe=rows,preceding:2,following:1\nproject=500,100\n"
+        "functions=rank:r,count_all:n,sum:100:s,count:100:c,row_number:rn,"
+        "dense_rank:d,sum:500:t,count:500:w\n");
+}
+
+void write_id_input(const fs::path& path, std::span<const InputRow> rows,
+                    std::span<const std::size_t> pieces, const IdLayout& layout) {
+    BatchWriter writer(path, layout.schema);
+    check(writer.identified(), "identified writer emits WKCB2");
+    writer.append(ColumnBatch(5, 0, 0));
+    for (std::size_t first = 0, split = 0; first < rows.size(); ++split) {
+        const auto count = std::min(rows.size() - first, pieces[split % pieces.size()]);
+        ColumnBatch batch(5, count, first);
+        for (std::size_t row = 0; row < count; ++row) {
+            for (std::size_t col = 0; col < 5; ++col) {
+                auto value = input_member(rows[first + row], layout.members[col]);
+                if (!value && !layout.schema[col].nullable) {
+                    value = 73;
+                }
+                batch.column(col).put(row, value);
+            }
+        }
+        writer.append(batch);
+        first += count;
+        if (split % 3 == 1) {
+            writer.append(ColumnBatch(5, 0, first));
+        }
+    }
+    writer.finish();
+}
+
+void stable_id_binding() {
+    TestDirectory temp;
+    auto data = dataset(317);
+    constexpr std::size_t pieces[] = {19, 7, 43};
+    const auto layout_a = id_layout_a();
+    const auto layout_b = id_layout_b();
+    const auto input_a = temp.path / "a.wkcb";
+    const auto input_b = temp.path / "b.wkcb";
+    write_id_input(input_a, data, pieces, layout_a);
+    write_id_input(input_b, data, pieces, layout_b);
+
+    const auto desc_a = BatchReader(input_a).describe();
+    const auto desc_b = BatchReader(input_b).describe();
+    check(desc_a.schema == layout_a.schema && desc_b.schema == layout_b.schema,
+          "WKCB2 round trip preserves ids, names and physical order");
+    check(desc_a.digest != desc_b.digest, "different physical layouts are separate input identities");
+    check(desc_a.rows == data.size(), "WKCB2 row accounting");
+
+    auto spec = id_window();
+    auto bound_a = bind_window(desc_a.schema, spec);
+    auto bound_b = bind_window(desc_b.schema, spec);
+    check(bound_a.partition_physical == 3 && bound_a.order_physical == 1,
+          "layout A resolves ids at their physical slots");
+    check(bound_b.partition_physical == 0 && bound_b.order_physical == 3,
+          "reordered layout B resolves the same ids at new physical slots");
+    check(bound_a.partition_id == 400 && bound_a.order_id == 200 &&
+          bound_b.partition_id == 400 && bound_b.order_id == 200,
+          "partition and order stay bound to stable ids");
+    check(bound_a.comparator == bound_b.comparator,
+          "comparator identity is stable across reorder and rename");
+    check(bound_a.digest != bound_b.digest, "normalized bound specs still encode the physical schema");
+    check(bound_a.scan_slots != bound_b.scan_slots, "scan projection follows physical layout");
+
+    // Canonical bound text round trips and keeps both identities.
+    const auto text_a = encode_bound_spec(bound_a);
+    check(text_a.starts_with("WKB2\n"), "id jobs publish a WKB2 bound specification");
+    auto decoded = decode_bound_spec(text_a);
+    check(decoded.digest == bound_a.digest && decoded.comparator == bound_a.comparator &&
+          decoded.spec.bind_by_id && decoded.input_schema == layout_a.schema,
+          "WKB2 canonical encoding round trip");
+
+    auto options = plan(11, spec, false);
+    const auto job_a = temp.path / "job-a";
+    const auto job_b = temp.path / "job-b";
+    auto report_a = run_or_resume(input_a, job_a, spec, options);
+    auto report_b = run_or_resume(input_b, job_b, spec, options);
+    check(report_a.manifest.identity.comparator == report_b.manifest.identity.comparator &&
+          report_a.manifest.identity.input != report_b.manifest.identity.input,
+          "jobs share comparator identity but keep distinct input identity");
+    const auto expected = oracle(data, spec);
+    verify_oracle(job_a, options, expected);
+    verify_oracle(job_b, options, expected);
+
+    const auto csv_a = temp.path / "a.csv";
+    const auto csv_b = temp.path / "b.csv";
+    const auto exported_a = export_committed(job_a, csv_a, options, true);
+    const auto exported_b = export_committed(job_b, csv_b, options, true);
+    check(exported_a.rows == exported_b.rows && exported_b.rows == data.size(),
+          "both layouts publish every row");
+    // Projection output columns carry the source field's current name, so the headers differ
+    // after the rename while every data row stays identical.
+    std::ifstream file_a(csv_a);
+    std::ifstream file_b(csv_b);
+    std::string header_a;
+    std::string header_b;
+    std::getline(file_a, header_a);
+    std::getline(file_b, header_b);
+    check(header_a != header_b &&
+              header_a.find("amount") != std::string::npos &&
+              header_b.find("mass") != std::string::npos,
+          "renamed projection columns reach the CSV header");
+    std::vector<std::string> rows_a;
+    std::vector<std::string> rows_b;
+    for (std::string line; std::getline(file_a, line);) rows_a.push_back(line);
+    for (std::string line; std::getline(file_b, line);) rows_b.push_back(line);
+    check(rows_a == rows_b, "CSV data rows are identical after reorder and rename");
+
+    // A job opened against one physical file cannot resume through a different layout.
+    rejects<FormatError>([&] { run_or_resume(input_b, job_a, spec, options, true); },
+                         "input content identity differs");
+
+    // Reopening through the original file continues the existing job without a new publication.
+    auto reopened = run_or_resume(input_a, job_a, spec, options, true);
+    check(reopened.manifest.generation == report_a.manifest.generation &&
+          reopened.manifest.prefix_digest == report_a.manifest.prefix_digest,
+          "original file resumes its own job in place");
+
+    // Binding mode must agree with the input family.
+    auto name_spec = window();
+    rejects<std::invalid_argument>([&] { bind_window(desc_a.schema, name_spec); },
+                                   "name binding requires a WKCB1");
+    rejects<std::invalid_argument>([&] { bind_window(schema(), spec); },
+                                   "id binding requires a WKCB2");
+
+    // Grammar and id resolution errors.
+    rejects<std::invalid_argument>(
+        [&] { bind_window(desc_a.schema,
+                          parse_spec("binding=id\npartition=999\norder=200\n"
+                                     "frame=rows,current,current\nfunctions=rank:r\n")); },
+        "column id does not exist");
+    rejects<std::invalid_argument>(
+        [&] { parse_spec("binding=id\npartition=p\norder=200\nframe=rows,current,current\n"
+                         "functions=rank:r\n"); },
+        "partition, order, frame and functions are required");
+    rejects<std::invalid_argument>(
+        [&] { bind_window(desc_a.schema,
+                          parse_spec("binding=id\npartition=0\norder=200\n"
+                                     "frame=rows,current,current\nfunctions=rank:r\n")); },
+        "expected a positive column id");
+    rejects<std::invalid_argument>(
+        [&] { parse_spec("binding=id\npartition=400\norder=200\nframe=rows,current,current\n"
+                         "project=p\nfunctions=rank:r\n"); },
+        "invalid projection column");
+    rejects<std::invalid_argument>(
+        [&] { parse_spec("binding=maybe\npartition=400\norder=200\nframe=rows,current,current\n"
+                         "functions=rank:r\n"); },
+        "binding must be name or id");
+    // binding=id may appear after the references; ordering of keys in the file is free.
+    const auto reordered_keys = parse_spec(
+        "partition=400\norder=200\nframe=rows,current,current\nfunctions=rank:r\nbinding=id\n");
+    check(reordered_keys.bind_by_id && reordered_keys.partition == "400",
+          "binding mode resolves before reference grammar checks");
+
+    // WKCB2 rejects duplicate or zero stable ids at the schema boundary.
+    auto duplicate = layout_a.schema;
+    duplicate[1].id = 100;
+    rejects<std::invalid_argument>([&] { BatchWriter(temp.path / "dup", duplicate); },
+                                   "duplicate stable column id");
+    auto zero_id = layout_a.schema;
+    zero_id[0].id = 0;
+    rejects<std::invalid_argument>([&] { BatchWriter(temp.path / "zero", zero_id); },
+                                   "nonzero unique id");
+}
+
 } // namespace
 
 int main() {
     const std::array tests{
         std::pair{"column_and_binding", &column_and_binding},
+        std::pair{"stable_id_binding", &stable_id_binding},
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},

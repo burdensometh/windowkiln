@@ -23,11 +23,31 @@ Each batch consists of a 32-byte descriptor followed by all column payloads. The
 
 The complete WKCB1 byte stream determines the input SHA-256. Physically different divisions of identical rows yield different input identities and the same result values.
 
-## WKB1 normalized specification
+### WKCB2 input with stable field identifiers
 
-`bound.wkb` is LF-delimited ASCII. The first line is `WKB1`. The next line is `schema=` with comma-separated `name:nullable` or `name:required` fields in physical order. The remaining lines use the public configuration grammar. Canonical encoding emits partition, order, direction, NULL policy only when FIRST, frame, project, and functions in that order. Zero offsets become current and numeric values have canonical decimal spelling. The spec SHA-256 covers the canonical encoding.
+WKCB2 keeps the same 48-byte header, batch descriptors and column payloads as WKCB1; only the file tag (`WKCB2`) and the schema records change. A schema record is 80 bytes instead of 72.
 
-The comparator SHA-256 covers the ASCII string `WK.order.1:<partition_slot>:<order_slot>:<direction>:<nulls>`. Slots are zero-based positions in the deduplicated scan projection. Direction is 0 for ascending and 1 for descending. NULL placement is 0 for FIRST and 1 for LAST. The scan projection gathers the partition and order columns first, then projection columns, then value-taking function inputs. Each first occurrence takes the next position.
+| Offset | Width | Content |
+| ---: | ---: | --- |
+| 0 | 1 | Type byte, 1 for `int64` |
+| 1 | 1 | Nullable (0 or 1) |
+| 2 | 1 | ASCII name length |
+| 3 | 1 | Reserved, zero |
+| 4–67 | 64 | Zero-padded ASCII name |
+| 68 | 8 | Stable field id (unsigned 64-bit, little endian, nonzero) |
+| 76 | 4 | Record CRC over bytes 0–75 |
+
+The stable field id is unique within one input and never reused for a different logical column. It survives physical reordering and renaming across input generations: a new WKCB2 file may place the same id at a different physical slot and give it a different name. Ids must be present on every column or on none; a zero id is reserved for the name-bound WKCB1 family. The 80-byte record carries one outer CRC covering the id and the shared data area; readers reject a missing, zero or duplicated id.
+
+As with WKCB1, the complete WKCB2 byte stream determines the input SHA-256, so a reordered or renamed layout is always a distinct input identity even when its rows and logical ids match another file.
+
+## WKB1 and WKB2 normalized specifications
+
+`bound.wkb` is LF-delimited ASCII. A name-bound job begins with the `WKB1` line; an id-bound job begins with `WKB2`. The next line is `schema=` with comma-separated fields in physical order. WKB1 fields spell `name:nullable` or `name:required`. WKB2 fields spell `name#id:nullable` or `name#id:required`, carrying the stable id alongside the current physical name. A WKB2 document next contains `binding=id`; the default `binding=name` is implicit and never emitted for WKB1. The remaining lines use the public configuration grammar. Canonical encoding emits binding (WKB2 only), partition, order, direction, NULL policy only when FIRST, frame, project, and functions in that order. Zero offsets become current and numeric values have canonical decimal spelling. The spec SHA-256 covers the canonical encoding.
+
+Under `binding=id`, the public grammar's `partition`, `order`, `project` entries and value-taking function sources reference decimal stable ids instead of names. Output aliases and projection column headers remain names: a projected column keeps the current physical name of the id it resolves to, so renaming an input column changes the output header while leaving every result value and the binding unchanged.
+
+The name-bound comparator SHA-256 covers the ASCII string `WK.order.1:<partition_slot>:<order_slot>:<direction>:<nulls>`. The id-bound comparator covers `WK.order.2:<partition_id>:<order_id>:<direction>:<nulls>`. Slots are zero-based positions in the deduplicated scan projection. Direction is 0 for ascending and 1 for descending. NULL placement is 0 for FIRST and 1 for LAST. The scan projection gathers the partition and order columns first, then projection columns, then value-taking function inputs. Each first occurrence takes the next position. Because the v2 comparator names stable ids rather than physical slots, two WKCB2 layouts that reorder or rename the same logical columns share a comparator identity. Their input and spec SHA-256 still differ, so each physical file remains an independent job identity.
 
 ## WKR1, WKO1, and WKOUT1 paged files
 

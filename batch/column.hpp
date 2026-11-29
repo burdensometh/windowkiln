@@ -30,6 +30,9 @@ struct Field {
     std::string name;
     ColumnType type = ColumnType::int64;
     bool nullable = true;
+    // Zero marks a name-bound WKCB1 field. WKCB2 fields carry a nonzero stable identifier
+    // that survives physical reordering and renaming across input generations.
+    std::uint64_t id = 0;
 
     bool operator==(const Field&) const = default;
 };

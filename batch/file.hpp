@@ -50,10 +50,14 @@ public:
     BatchWriter(const fs::path& path, Schema schema);
     void append(const ColumnBatch& batch);
     void finish();
+    // True when the schema carries stable field ids and the file is published as WKCB2.
+    bool identified() const noexcept { return v2_; }
 
 private:
     File file_;
     Schema schema_;
+    bool v2_;
+    std::size_t field_bytes_;
     std::uint64_t next_offset_;
     std::uint64_t batches_ = 0;
     std::uint64_t rows_ = 0;

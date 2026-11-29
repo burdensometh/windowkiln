@@ -35,6 +35,9 @@ struct FunctionSpec {
 };
 
 struct WindowSpec {
+    // Name binding resolves references through WKCB1 column names. ID binding resolves
+    // decimal field references through the stable WKCB2 column identifiers.
+    bool bind_by_id = false;
     std::string partition;
     std::string order;
     Direction direction = Direction::ascending;
@@ -61,6 +64,9 @@ struct BoundWindow {
     std::vector<std::uint16_t> scan_slots;
     std::vector<std::uint16_t> project_slots;
     std::vector<BoundCall> calls;
+    // Stable identifiers of the bound partition and order columns. Zero for name-bound jobs.
+    std::uint64_t partition_id = 0;
+    std::uint64_t order_id = 0;
     Digest digest{};
     Digest comparator{};
 };
@@ -77,5 +83,9 @@ BoundWindow decode_bound_spec(std::string_view text);
 std::string_view type_name(ColumnType type);
 std::string_view function_name(Function function);
 Wide relative_offset(const FrameBound& bound);
+
+// Parses a decimal WKCB2 field reference. Throws when the text is not a positive u64.
+std::uint64_t parse_field_id(std::string_view text);
+bool is_field_id(std::string_view text) noexcept;
 
 } // namespace wk
