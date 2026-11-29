@@ -11,7 +11,8 @@ struct Aggregate {
 };
 
 bool aggregates(Function function) {
-    return function == Function::sum || function == Function::count;
+    return function == Function::sum || function == Function::avg ||
+           function == Function::count;
 }
 
 class Reducer {
@@ -49,11 +50,15 @@ public:
     std::optional<Wide> value(BoundCall const& call, const FramedRow& row) const {
         switch (call.function) {
         case Function::sum:
+        case Function::avg:
         case Function::count: {
             const auto found = std::find(slots_.begin(), slots_.end(), call.slot);
             const auto& state = aggregates_.at(static_cast<std::size_t>(found - slots_.begin()));
             if (call.function == Function::count) {
                 return state.count;
+            }
+            if (call.function == Function::avg) {
+                return average_scaled(state.sum, state.count, call.decimals);
             }
             return state.count ? std::optional<Wide>(state.sum) : std::nullopt;
         }
@@ -109,6 +114,11 @@ public:
                     throw FormatError("WKOUT1 empty frame has a valid SUM");
                 }
                 break;
+            case Function::avg:
+                if (found != expected_average(call, begin, end)) {
+                    throw FormatError("WKOUT1 AVG rounding or validity disagrees with frame members");
+                }
+                break;
             case Function::count:
                 if (!found || *found > end - begin) {
                     throw FormatError("WKOUT1 COUNT(value) exceeds its frame");
@@ -137,6 +147,20 @@ private:
         if (value != expected) {
             throw FormatError("WKOUT1 ranking value differs from ordered position or peer span");
         }
+    }
+
+    // Recompute the AVG straight from the ordered partition so the verifier
+    // exercises the same shared rounding routine on the read side.
+    std::optional<Wide> expected_average(const BoundCall& call, Wide begin, Wide end) {
+        Wide sum = 0;
+        std::uint64_t present = 0;
+        for (Wide local = begin; local < end; ++local) {
+            if (auto cell = partition_.cell(static_cast<std::uint64_t>(local), call.slot)) {
+                sum += static_cast<Wide>(*cell);
+                ++present;
+            }
+        }
+        return average_scaled(sum, present, call.decimals);
     }
 
     PartitionReader& partition_;

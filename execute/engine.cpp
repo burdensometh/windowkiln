@@ -111,7 +111,7 @@ void protect_job_path(const fs::path& job, const fs::path& target) {
 class CsvWriter {
 public:
     CsvWriter(const fs::path& path, const Schema& schema, Budget& budget)
-        : stage_(path), file_(stage_, File::Mode::create), line_(&budget) {
+        : stage_(path), file_(stage_, File::Mode::create), line_(&budget), schema_(schema) {
         line_.reserve(41 * schema.size());
     }
 
@@ -134,7 +134,7 @@ public:
                     line_ += ',';
                 }
                 if (const auto value = view.value(col, row)) {
-                    line_ += decimal(*value);
+                    line_ += format_value(col, *value);
                 }
             }
             line_ += '\n';
@@ -155,6 +155,11 @@ public:
     std::uint64_t bytes() const noexcept { return bytes_; }
 
 private:
+    std::string format_value(std::size_t column, Wide value) const {
+        const auto decimals = column < schema_.size() ? schema_[column].decimals : 0;
+        return decimals ? decimal_fixed(value, decimals) : decimal(value);
+    }
+
     void write(std::string_view text) {
         file_.write_exact(bytes_, std::as_bytes(std::span(text.data(), text.size())));
         hash_.append(text);
@@ -164,6 +169,7 @@ private:
     fs::path stage_;
     File file_;
     std::pmr::string line_;
+    const Schema& schema_;
     Sha256 hash_;
     std::uint64_t rows_ = 0;
     std::uint64_t bytes_ = 0;

@@ -100,8 +100,9 @@ FrameSpec parse_frame(std::string_view value) {
 }
 
 Function parse_function(std::string_view name) {
-    constexpr Function functions[]{Function::sum, Function::count, Function::count_all,
-                                    Function::row_number, Function::rank, Function::dense_rank};
+    constexpr Function functions[]{Function::sum, Function::avg, Function::count,
+                                    Function::count_all, Function::row_number, Function::rank,
+                                    Function::dense_rank};
     for (const auto function : functions) {
         if (name == function_name(function)) {
             return function;
@@ -111,13 +112,37 @@ Function parse_function(std::string_view name) {
 }
 
 bool takes_source(Function function) {
-    return function == Function::sum || function == Function::count;
+    return function == Function::sum || function == Function::avg ||
+           function == Function::count;
+}
+
+unsigned average_decimals(std::string_view text) {
+    unsigned value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+        value > max_average_decimals) {
+        bad("avg decimals must be an integer from 0 to " +
+            std::to_string(max_average_decimals));
+    }
+    return value;
 }
 
 FunctionSpec parse_call(std::string_view value) {
     Tokens tokens(value, ':');
     auto name = tokens.next().value();
     auto function = parse_function(name);
+    if (function == Function::avg) {
+        // Grammar: avg:source:decimals:alias (four colon-separated fields).
+        auto source = tokens.next();
+        auto digits = tokens.next();
+        auto alias = tokens.next();
+        if (!source || !digits || !alias || tokens.next() || !is_identifier(*source) ||
+            !is_identifier(*alias)) {
+            bad("avg takes source, decimals and alias, as avg:source:decimals:alias");
+        }
+        return {function, std::string(*source), std::string(*alias),
+                average_decimals(*digits)};
+    }
     auto source = takes_source(function) ? tokens.next() : std::optional<std::string_view>{""};
     auto alias = tokens.next();
     if (!source || !alias || tokens.next() || !is_identifier(*alias) ||
@@ -208,6 +233,7 @@ std::string_view type_name(ColumnType type) {
 std::string_view function_name(Function function) {
     switch (function) {
     case Function::sum: return "sum";
+    case Function::avg: return "avg";
     case Function::count: return "count";
     case Function::count_all: return "count_all";
     case Function::row_number: return "row_number";
@@ -339,10 +365,13 @@ BoundWindow bind_window(const Schema& schema, WindowSpec spec) {
         } else if (!call.source.empty()) {
             bad("unexpected source column for " + call.alias);
         }
-        const bool sum = call.function == Function::sum;
-        bound.calls.push_back({call.function, slot, call.alias});
-        bound.output_schema.push_back({call.alias, sum ? ColumnType::int128 : ColumnType::uint64,
-                                       sum});
+        const bool wide = call.function == Function::sum || call.function == Function::avg;
+        bound.calls.push_back({call.function, slot, call.alias, call.decimals});
+        Field output{call.alias, wide ? ColumnType::int128 : ColumnType::uint64, wide};
+        if (call.function == Function::avg) {
+            output.decimals = static_cast<std::uint8_t>(call.decimals);
+        }
+        bound.output_schema.push_back(output);
     }
     bound.digest = sha256(encode_bound_spec(bound));
     std::ostringstream comparator;
@@ -380,6 +409,9 @@ std::string encode_bound_spec(const BoundWindow& bound) {
         out << separator << function_name(call.function) << ':';
         if (takes_source(call.function)) {
             out << call.source << ':';
+        }
+        if (call.function == Function::avg) {
+            out << call.decimals << ':';
         }
         out << call.alias;
         separator = ",";

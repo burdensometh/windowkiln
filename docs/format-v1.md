@@ -25,7 +25,7 @@ The complete WKCB1 byte stream determines the input SHA-256. Physically differen
 
 ## WKB1 normalized specification
 
-`bound.wkb` is LF-delimited ASCII. The first line is `WKB1`. The next line is `schema=` with comma-separated `name:nullable` or `name:required` fields in physical order. The remaining lines use the public configuration grammar. Canonical encoding emits partition, order, direction, NULL policy only when FIRST, frame, project, and functions in that order. Zero offsets become current and numeric values have canonical decimal spelling. The spec SHA-256 covers the canonical encoding.
+`bound.wkb` is LF-delimited ASCII. The first line is `WKB1`. The next line is `schema=` with comma-separated `name:nullable` or `name:required` fields in physical order. The remaining lines use the public configuration grammar. Canonical encoding emits partition, order, direction, NULL policy only when FIRST, frame, project, and functions in that order. Zero offsets become current and numeric values have canonical decimal spelling. An `avg:source:decimals:alias` function always spells its `decimals` field (0–6), so changing the scale changes the canonical text and the specification digest. The spec SHA-256 covers the canonical encoding.
 
 The comparator SHA-256 covers the ASCII string `WK.order.1:<partition_slot>:<order_slot>:<direction>:<nulls>`. Slots are zero-based positions in the deduplicated scan projection. Direction is 0 for ascending and 1 for descending. NULL placement is 0 for FIRST and 1 for LAST. The scan projection gathers the partition and order columns first, then projection columns, then value-taking function inputs. Each first occurrence takes the next position.
 
@@ -48,7 +48,7 @@ WKR1 and the ordered WKO1 store one required u64 row ordinal vector followed by 
 
 The WKO1 catalog has ordinal 0, generation 1 and capacity 32. Each 32-byte catalog entry holds global first ordered row (u64 at 0), row count (u64 at 8), partition key (int64 at 16), key presence (u8 at 24), and seven zero bytes. Catalog entry position determines partition ordinal. A NULL key has a zero payload. Entries are strictly increasing by key, with NULL first, and span the ordered file exactly.
 
-WKOUT1 uses partition ordinal and commit generation. The resulting column order, widths and validity follow the bound output schema. Receipt coordinates, counts, and rankings are required u64. Key and projected input values follow their input int64 nullability. SUM uses nullable signed 16-byte values. Each page carries the actual number of rows and encodes each bitmap for that count, including a short last page. The first row in the page index is local to its segment.
+WKOUT1 uses partition ordinal and commit generation. The resulting column order, widths and validity follow the bound output schema. Receipt coordinates, counts, and rankings are required u64. Key and projected input values follow their input int64 nullability. SUM and AVG use nullable signed 16-byte values. An AVG slot stores a fixed-point integer on the decimal scale `10^decimals` declared in the bound specification (the scale itself lives in the bound schema metadata, not in the page bytes); the value is rounded half-to-even in exact integer arithmetic. Each page carries the actual number of rows and encodes each bitmap for that count, including a short last page. The first row in the page index is local to its segment.
 
 ## WKM1 manifest and prefix journal
 

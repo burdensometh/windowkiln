@@ -23,6 +23,17 @@ using Tag = std::array<Byte, 8>;
 Tag tag(std::string_view value);
 std::string hex(const Digest& digest);
 std::string decimal(Wide value);
+// Decimal spelling of a fixed-point signed value whose scale is 10^decimals.
+// The declared number of fractional digits is always emitted (zero padded).
+std::string decimal_fixed(Wide scaled, unsigned decimals);
+
+constexpr unsigned max_average_decimals = 6;
+
+// Rounds sum/count to scale 10^decimals using round-half-to-even (banker's
+// rounding) in exact integer arithmetic. nullopt means no non-NULL member was
+// present; a zero sum still yields a valid signed zero (0). The magnitude path
+// keeps positive and negative exact halves symmetric.
+std::optional<Wide> average_scaled(Wide sum, std::uint64_t count, unsigned decimals);
 
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b);
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b);

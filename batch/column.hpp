@@ -30,6 +30,9 @@ struct Field {
     std::string name;
     ColumnType type = ColumnType::int64;
     bool nullable = true;
+    // Output-only metadata: int128 AVG columns carry a fixed-point scale of 10^decimals.
+    // Input, receipt, SUM, and unsigned columns always use zero (plain integer spelling).
+    std::uint8_t decimals = 0;
 
     bool operator==(const Field&) const = default;
 };

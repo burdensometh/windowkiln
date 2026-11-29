@@ -46,6 +46,82 @@ std::string decimal(Wide value) {
     return {cursor, buffer.end()};
 }
 
+namespace {
+
+UWide scale_power(unsigned decimals) {
+    UWide scale = 1;
+    for (unsigned index = 0; index < decimals; ++index) {
+        scale *= 10;
+    }
+    return scale;
+}
+
+} // namespace
+
+std::string decimal_fixed(Wide scaled, unsigned decimals) {
+    if (decimals == 0) {
+        return decimal(scaled);
+    }
+    const bool negative = scaled < 0;
+    UWide magnitude = static_cast<UWide>(scaled);
+    if (negative) {
+        magnitude = UWide(0) - magnitude;
+    }
+    const UWide scale = scale_power(decimals);
+    const UWide whole = magnitude / scale;
+    const UWide fraction = magnitude % scale;
+    std::string result;
+    result.reserve(42 + decimals);
+    if (negative) {
+        result.push_back('-');
+    }
+    result += decimal(static_cast<Wide>(whole));
+    result.push_back('.');
+    unsigned emitted = 0;
+    for (UWide place = scale / 10; place != 0; place /= 10, ++emitted) {
+        result.push_back(static_cast<char>('0' + fraction / place % 10));
+    }
+    if (emitted != decimals) {
+        throw std::logic_error("decimal fraction emitted the wrong number of digits");
+    }
+    return result;
+}
+
+std::optional<Wide> average_scaled(Wide sum, std::uint64_t count, unsigned decimals) {
+    if (count == 0) {
+        return std::nullopt;
+    }
+    if (decimals > max_average_decimals) {
+        throw std::invalid_argument("average decimals must be between 0 and 6");
+    }
+    // Work on the magnitude so a negative half picks the even member symmetrically.
+    const bool negative = sum < 0;
+    UWide magnitude = static_cast<UWide>(sum);
+    if (negative) {
+        magnitude = UWide(0) - magnitude;
+    }
+    const UWide divisor = count;
+    const UWide scale = scale_power(decimals);
+    // Split into integer quotient and remainder before scaling so the products
+    // stay inside 128 bits even for int64 extremes: every term is bounded by
+    // the input magnitude times 10^6, far below 2^127.
+    const UWide quotient = magnitude / divisor;
+    const UWide remainder = magnitude % divisor;
+    const UWide scaled_remainder = remainder * scale;
+    UWide rounded = quotient * scale + scaled_remainder / divisor;
+    const UWide fraction = scaled_remainder % divisor;
+    const UWide twice_fraction = fraction * 2;
+    if (twice_fraction > divisor) {
+        rounded += 1;
+    } else if (twice_fraction == divisor) {
+        // Exactly half a scaled unit: round to the nearest even scaled value.
+        if ((rounded & UWide{1}) != 0) {
+            rounded += 1;
+        }
+    }
+    return negative ? -static_cast<Wide>(rounded) : static_cast<Wide>(rounded);
+}
+
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b) {
     if (b > std::numeric_limits<std::uint64_t>::max() - a) {
         throw FormatError("integer overflow computing file position");

@@ -26,12 +26,13 @@ struct FrameSpec {
     bool operator==(const FrameSpec&) const = default;
 };
 
-enum class Function : std::uint8_t { sum, count, count_all, row_number, rank, dense_rank };
+enum class Function : std::uint8_t { sum, avg, count, count_all, row_number, rank, dense_rank };
 
 struct FunctionSpec {
     Function function;
     std::string source;
     std::string alias;
+    unsigned decimals = 0;
 };
 
 struct WindowSpec {
@@ -48,6 +49,7 @@ struct BoundCall {
     Function function;
     std::uint16_t slot;
     std::string alias;
+    unsigned decimals = 0;
 };
 
 struct BoundWindow {

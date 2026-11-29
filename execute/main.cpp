@@ -144,7 +144,8 @@ void schema_json(const Schema& schema) {
     for (const auto& field : schema) {
         std::cout << separator << "{\"name\":\"" << field.name << "\",\"type\":\""
                   << type_name(field.type) << "\",\"nullable\":"
-                  << (field.nullable ? "true" : "false") << '}';
+                  << (field.nullable ? "true" : "false") << ",\"decimals\":"
+                  << static_cast<unsigned>(field.decimals) << '}';
         separator = ",";
     }
     std::cout << ']';

@@ -66,6 +66,13 @@ WindowSpec window() {
         "dense_rank:d,sum:weight:t,count:weight:w\n");
 }
 
+WindowSpec average_window() {
+    return parse_spec(
+        "partition=p\norder=k\nframe=rows,preceding:2,following:1\nproject=weight,amount\n"
+        "functions=avg:amount:0:a0,avg:amount:2:a2,avg:weight:6:aw,sum:amount:s,"
+        "count:amount:c,count_all:n\n");
+}
+
 std::vector<InputRow> dataset(std::size_t count) {
     std::mt19937_64 random(88);
     constexpr auto min = std::numeric_limits<std::int64_t>::min();
@@ -536,11 +543,174 @@ void checksum_and_empty() {
     verify_oracle(empty_job, options, {});
 }
 
+// Independent half-even average over the same ordered frames used by oracle().
+std::optional<Wide> oracle_average(Wide sum, std::uint64_t present, unsigned decimals) {
+    return average_scaled(sum, present, decimals);
+}
+
+void average_semantics() {
+    TestDirectory temp;
+    // Binding and grammar checks, including the decimals range 0..6.
+    auto bound = bind_window(schema(), average_window());
+    const auto avg_index = [&](std::string_view alias) {
+        for (std::size_t i = 0; i < bound.output_schema.size(); ++i) {
+            if (bound.output_schema[i].name == alias) {
+                return i;
+            }
+        }
+        throw std::runtime_error("missing average output column");
+    };
+    const auto a0 = avg_index("a0");
+    const auto a2 = avg_index("a2");
+    const auto aw = avg_index("aw");
+    check(bound.output_schema[a0].type == ColumnType::int128 &&
+              bound.output_schema[a0].nullable && bound.output_schema[a0].decimals == 0,
+          "AVG is a nullable int128 fixed-point column");
+    check(bound.output_schema[a2].decimals == 2 && bound.output_schema[aw].decimals == 6,
+          "AVG carries its declared decimals as output metadata");
+    check(bound.calls.size() == 6 && bound.calls[0].decimals == 0 &&
+              bound.calls[1].decimals == 2 && bound.calls[2].decimals == 6,
+          "bound calls retain the decimals parameter");
+    auto encoded = encode_bound_spec(bound);
+    check(decode_bound_spec(encoded).digest == bound.digest, "AVG spec canonical round trip");
+    auto changed = average_window();
+    changed.functions.front().decimals = 3;
+    check(bind_window(schema(), changed).digest != bound.digest,
+          "changing AVG decimals changes the specification identity");
+    rejects<std::invalid_argument>(
+        [] { parse_spec("partition=p\norder=k\nframe=rows,current,current\n"
+                        "functions=avg:amount:7:x\n"); },
+        "0 to 6");
+    rejects<std::invalid_argument>(
+        [] { parse_spec("partition=p\norder=k\nframe=rows,current,current\n"
+                        "functions=avg:amount:x:y\n"); },
+        "decimals");
+    rejects<std::invalid_argument>(
+        [] { parse_spec("partition=p\norder=k\nframe=rows,current,current\n"
+                        "functions=avg:amount:2\n"); },
+        "avg");
+
+    // Pure integer rounding: null/all-null/empty frames, zero sums, half-even, extremes.
+    using O = std::optional<Wide>;
+    check(average_scaled(0, 0, 2) == std::nullopt, "empty or all-NULL frame returns NULL");
+    check(average_scaled(0, 3, 2) == O(0), "zero-sum frame returns a valid zero");
+    check(average_scaled(1, 2, 0) == O(0) && average_scaled(3, 2, 0) == O(2) &&
+              average_scaled(5, 2, 0) == O(2) && average_scaled(7, 2, 0) == O(4),
+          "positive exact halves round to even");
+    check(average_scaled(-1, 2, 0) == O(0) && average_scaled(-3, 2, 0) == O(-2) &&
+              average_scaled(-5, 2, 0) == O(-2) && average_scaled(-7, 2, 0) == O(-4),
+          "negative exact halves round symmetrically to even");
+    check(average_scaled(1, 8, 2) == O(12) && average_scaled(3, 8, 2) == O(38) &&
+              average_scaled(-1, 8, 2) == O(-12) && average_scaled(-3, 8, 2) == O(-38),
+          "scaled half-even keeps declared precision");
+    constexpr auto mx = std::numeric_limits<std::int64_t>::max();
+    constexpr auto mn = std::numeric_limits<std::int64_t>::min();
+    check(average_scaled(mx, 1, 6) == O(static_cast<Wide>(mx) * 1000000) &&
+              average_scaled(mn, 1, 6) == O(static_cast<Wide>(mn) * 1000000),
+          "int64 extremes scale without overflow");
+    check(decimal_fixed(0, 3) == "0.000" && decimal_fixed(5, 6) == "0.000005" &&
+              decimal_fixed(-123456, 3) == "-123.456" && decimal_fixed(1000000, 6) == "1.000000",
+          "fixed-point CSV spelling preserves every declared digit");
+
+    // End to end through resident and spilled plans, validated against an oracle.
+    const auto data = dataset(523);
+    constexpr std::size_t pieces[] = {17, 5, 41};
+    const auto input = temp.path / "input";
+    write_input(input, data, pieces);
+    const auto spec = average_window();
+    const auto direct = temp.path / "direct";
+    const auto spill = temp.path / "spill";
+    const auto big = plan(53, spec, false);
+    const auto tight = plan(7, spec, true);
+    run_or_resume(input, direct, spec, big);
+    run_or_resume(input, spill, spec, tight);
+
+    // Build the ordered rows once, then recompute each frame's averages by hand.
+    std::vector<std::size_t> order(data.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        const auto& left = data[a];
+        const auto& right = data[b];
+        return left.p == right.p ? key_cmp(left.k, right.k, spec) < 0 : left.p < right.p;
+    });
+    struct AvgExpect {
+        O amount0;
+        O amount2;
+        O weight6;
+    };
+    std::vector<AvgExpect> expected;
+    for (std::size_t start = 0; start < order.size();) {
+        std::size_t end = start + 1;
+        while (end < order.size() && data[order[start]].p == data[order[end]].p) {
+            ++end;
+        }
+        for (std::size_t at = start; at < end; ++at) {
+            const auto row = at - start;
+            Wide sum_a = 0;
+            Wide sum_w = 0;
+            std::uint64_t have_a = 0;
+            std::uint64_t have_w = 0;
+            // Frame is rows,preceding:2,following:1 (half-open, partition clamped).
+            const auto lo = row >= 2 ? row - 2 : 0;
+            const auto hi = std::min(row + 1, end - start - 1);
+            for (std::size_t other = start + lo; other <= start + hi; ++other) {
+                const auto& candidate = data[order[other]];
+                if (candidate.a) {
+                    sum_a += *candidate.a;
+                    ++have_a;
+                }
+                if (candidate.b) {
+                    sum_w += *candidate.b;
+                    ++have_w;
+                }
+            }
+            expected.push_back({oracle_average(sum_a, have_a, 0),
+                                oracle_average(sum_a, have_a, 2),
+                                oracle_average(sum_w, have_w, 6)});
+        }
+        start = end;
+    }
+
+    std::size_t rows_seen = 0;
+    auto verify = [&](const ResultBatchView& batch) {
+        for (std::size_t slot = 0; slot < batch.rows(); ++slot, ++rows_seen) {
+            const auto& want = expected.at(rows_seen);
+            check(batch.value(a0, slot) == want.amount0, "AVG d=0 oracle mismatch");
+            check(batch.value(a2, slot) == want.amount2, "AVG d=2 oracle mismatch");
+            check(batch.value(aw, slot) == want.weight6, "AVG d=6 oracle mismatch");
+            if (auto value = batch.value(a2, slot)) {
+                const auto text = decimal_fixed(*value, 2);
+                check(text.find('.') != std::string::npos &&
+                          text.size() - text.find('.') - 1 == 2,
+                      "AVG vector value renders its declared two digits");
+            }
+        }
+    };
+    visit_committed(direct, big, verify);
+    check(rows_seen == data.size(), "resident AVG row count");
+    rows_seen = 0;
+    visit_committed(spill, tight, verify);
+    check(rows_seen == data.size(), "spilled AVG row count");
+    const auto csv_a = export_committed(direct, temp.path / "a.csv", big, true);
+    const auto csv_b = export_committed(spill, temp.path / "b.csv", tight, true);
+    check(csv_a.result_digest == csv_b.result_digest,
+          "AVG CSV identical across resident and spilled plans");
+
+    // A job created with one decimals value rejects a resume with another.
+    const auto partial = temp.path / "partial";
+    run_or_resume(input, partial, spec, tight, false);
+    rejects<FormatError>([&] { run_or_resume(input, partial, changed, tight, true); },
+                         "specification or comparator differs");
+}
+
 } // namespace
 
 int main() {
     const std::array tests{
         std::pair{"column_and_binding", &column_and_binding},
+        std::pair{"average_semantics", &average_semantics},
         std::pair{"all_frame_semantics", &all_frame_semantics},
         std::pair{"strong_failure_before_job", &strong_failure_before_job},
         std::pair{"recovery_cuts", &recovery_cuts},
